@@ -1,0 +1,67 @@
+; MaliWddm.inf - WDDM render-only miniport for Mali-G57 (MT6789)
+;
+; Development package for the GPU resources published by SAN I.
+; MaliWddmUmd.dll provides architecture queries during adapter bring-up.
+;
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/07/2026,0.2.101.0
+CatalogFile = MaliWddm.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = MaliWddm_Devices, NTarm64
+
+[MaliWddm_Devices.NTarm64]
+%MaliWddmDesc% = MaliWddm_Install, ACPI\SANI0004
+
+[MaliWddm_Install.NT]
+CopyFiles   = MaliWddm_Driver, MaliWddm_UMD
+AddReg      = MaliWddm_AddReg
+
+[MaliWddm_AddReg]
+HKR,,InstalledDisplayDrivers,0x00010000,"MaliWddmUmd","MaliWddmUmd","MaliWddmUmd"
+HKR,,UserModeDriverName,0x00010000,"%13%\MaliWddmUmd.dll","%13%\MaliWddmUmd.dll","%13%\MaliWddmUmd.dll"
+HKR,,HardwareInformation.AdapterString,0,"ARM Mali-G57 MC2"
+HKR,,HardwareInformation.ChipType,0,"Mali-G57 MC2"
+HKR,,HardwareInformation.BiosString,0,"MT6789"
+HKR,,HardwareInformation.DacType,0,"Integrated RAMDAC"
+HKR,,VgaCompatible,0x00010001,0
+
+[MaliWddm_Install.NT.Services]
+AddService = MaliWddm, 0x00000002, MaliWddm_Service
+
+[MaliWddm_Service]
+DisplayName    = %MaliWddmDesc%
+ServiceType    = 1                  ; SERVICE_KERNEL_DRIVER
+StartType      = 3                  ; SERVICE_DEMAND_START
+ErrorControl   = 1                  ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\MaliWddm.sys
+
+[DestinationDirs]
+MaliWddm_Driver = 13
+MaliWddm_UMD    = 13
+
+[MaliWddm_Driver]
+MaliWddm.sys
+
+[MaliWddm_UMD]
+MaliWddmUmd.dll
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+MaliWddm.sys     = 1
+MaliWddmUmd.dll  = 1
+
+[Strings]
+ManufacturerName = "Rennsproject"
+ProviderName   = "MTK Mali Windows Project"
+MaliWddmDesc   = "ARM Mali-G57 MC2"
+DiskName       = "Mali WDDM Driver Disk"

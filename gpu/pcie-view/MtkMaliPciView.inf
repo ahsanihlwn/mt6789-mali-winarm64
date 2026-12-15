@@ -1,0 +1,27 @@
+; Passive non-WDDM endpoint binding for ARM Mali-G57 MC2 PCIe View (ZERO ghost monitor!)
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Provider%
+DriverVer   = 12/14/2026,0.1.0.1
+CatalogFile = MtkMaliPciView.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Models,NTarm64
+
+[Models.NTarm64]
+%DevDesc% = NullInstall,PCI\VEN_13B5&DEV_9093&SUBSYS_678914C3&REV_00
+
+[NullInstall.NT]
+; Passive telemetry mirror only: intentionally no WDDM miniport and no VidPN targets.
+
+[NullInstall.NT.Services]
+AddService = ,2
+
+[Strings]
+Provider = "RennsProject"
+DevDesc  = "ARM Mali-G57 MC2 (PCIe 3.0 x16 Telemetry View)"

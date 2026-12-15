@@ -1,0 +1,89 @@
+; RennsProject ARM Mali WDDM + Vulkan 1.3 (PanVK v9) unified package (ARM64 + WoW64 x86 UMD & Vulkan ICD)
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/14/2026,0.2.146.29
+CatalogFile = RennsProject_arm_mali.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = MaliWddm_Devices, NTarm64
+
+[MaliWddm_Devices.NTarm64]
+%MaliWddmDesc% = MaliWddm_Install, ACPI\SANI0062
+
+[MaliWddm_Install.NT]
+CopyFiles   = MaliWddm_Driver, MaliWddm_UMD, MaliWddm_Vulkan
+AddReg      = MaliWddm_AddReg
+
+[MaliWddm_AddReg]
+HKR,,InstalledDisplayDrivers,0x00010000,"RennsProject_arm_mali_umd","RennsProject_arm_mali_umd","RennsProject_arm_mali_umd"
+HKR,,UserModeDriverName,0x00010000,"%13%\RennsProject_arm_mali_umd.dll","%13%\RennsProject_arm_mali_umd.dll","%13%\RennsProject_arm_mali_umd.dll"
+HKR,,UserModeDriverNameWow,0x00010000,"%13%\RennsProject_arm_mali_umd_wow.dll","%13%\RennsProject_arm_mali_umd_wow.dll","%13%\RennsProject_arm_mali_umd_wow.dll"
+HKR,,VulkanDriverName,0x00000000,"%13%\RennsProject_panvk_icd.json"
+HKR,,VulkanDriverNameWow,0x00000000,"%13%\RennsProject_panvk_icd_wow.json"
+HKLM,"SOFTWARE\Khronos\Vulkan\Drivers","%13%\RennsProject_panvk_icd.json",0x00010001,0
+HKLM,"SOFTWARE\WOW6432Node\Khronos\Vulkan\Drivers","%13%\RennsProject_panvk_icd_wow.json",0x00010001,0
+HKR,,HardwareInformation.AdapterString,0,"ARM Mali-G57 MC2"
+HKR,,HardwareInformation.ChipType,0,"Mali-G57 MC2"
+HKR,,HardwareInformation.BiosString,0,"MT6789"
+HKR,,HardwareInformation.DacType,0,"Integrated RAMDAC"
+HKR,,VgaCompatible,0x00010001,0
+
+[MaliWddm_Install.NT.Services]
+AddService = RennsProjectArmMali, 0x00000002, MaliWddm_Service
+
+[MaliWddm_Service]
+DisplayName    = %MaliWddmDesc%
+ServiceType    = 1                  ; SERVICE_KERNEL_DRIVER
+StartType      = 3                  ; SERVICE_DEMAND_START
+ErrorControl   = 1                  ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\RennsProject_arm_mali.sys
+
+[DestinationDirs]
+MaliWddm_Driver = 13
+MaliWddm_UMD    = 13
+MaliWddm_Vulkan = 13
+
+[MaliWddm_Driver]
+RennsProject_arm_mali.sys
+
+[MaliWddm_UMD]
+RennsProject_arm_mali_umd.dll
+RennsProject_arm_mali_umd_wow.dll
+
+[MaliWddm_Vulkan]
+RennsProject_arm_mali_vk.dll
+RennsProject_panvk_icd.json
+RennsProject_arm_mali_vk_wow.dll
+RennsProject_panvk_icd_wow.json
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+RennsProject_arm_mali.sys         = 1
+RennsProject_arm_mali_umd.dll     = 1
+RennsProject_arm_mali_umd_wow.dll = 1
+RennsProject_arm_mali_vk.dll      = 1
+RennsProject_panvk_icd.json       = 1
+RennsProject_arm_mali_vk_wow.dll  = 1
+RennsProject_panvk_icd_wow.json   = 1
+
+[Strings]
+ProviderName     = "RennsProject"
+ManufacturerName = "RennsProject"
+MaliWddmDesc     = "ARM Mali-G57 MC2"
+DiskName         = "Mali WDDM Driver Disk"
+
+
+
+
+
+
+
+

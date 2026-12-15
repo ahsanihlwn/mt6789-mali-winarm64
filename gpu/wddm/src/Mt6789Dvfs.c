@@ -1,0 +1,803 @@
+/* SPDX-License-Identifier: MIT */
+#include <ntifs.h>
+#include "mtk_wddm.h"
+#include "MaliKmd.h"
+#include "mali_mt6789_clock.h"
+#include "MtkFhctlMailbox.h"
+#include "MtkGpuOpp.h"
+#include "MtkGpuThermal.h"
+#include "MtkGpuThermalIoctl.h"
+#include "RennsprojectMt6789GpuRails.h"
+
+#define TOP_CFG4_OFFSET 0x050u
+#define MFG_FHCTL_OWNER_OFFSET 0xe00u
+#define MFG_FHCTL_CONFIG_OFFSET 0xeb4u
+#define MFG_RATE_MASK (MTK_MFG_PCW_MASK | MTK_MFG_POSTDIV_MASK)
+#define MFG_MUX 0x01060000u
+#define MFG_FHCTL_MODE_MASK 7u
+#define MFG_FHCTL_DFS_MODE 5u
+#define QUALIFIED_RAIL_UV 850000u
+#define QUALIFIED_LOW_HZ 390000000u
+#define QUALIFIED_HIGH_HZ 519000000u
+#define POSTDIV_CAP_HZ 990000000u
+#define POSTDIV_SETTLE_US 20u
+
+enum { Tx, Rx, Send, Set, Clear, Receive };
+static const struct {
+    ULONG Address;
+    ULONG Length;
+    ULONG Protection;
+} MailboxResources[] = {
+#define MAILBOX_ENTRY(Name, Base, Size, Write) [Name] = {Base, Size, (Write) ? PAGE_READWRITE : PAGE_READONLY},
+    MTK_FHCTL_RESOURCES(MAILBOX_ENTRY)
+#undef MAILBOX_ENTRY
+};
+
+C_ASSERT(ARRAYSIZE(MailboxResources) == ARRAYSIZE(((MALI_MT6789_DVFS *)0)->Mailbox));
+
+/* The board publishes the FHCTL channel through ACPI. These read-only
+ * snapshots use the same MT6789 registers as the GPCK firmware method.
+ * SPM stays with the existing GPU power owner. No AML runs during a hop. */
+static ULONG ReadMfgRate(MTK_WDDM_DEVICE_EXTENSION *adapter)
+{
+    const MALI_MT6789_DVFS *dvfs = &adapter->Dvfs;
+    const MTK_GPU_SOC_DESC *soc = adapter->Hardware->Soc;
+    const ULONG before = READ_REGISTER_ULONG((PULONG)dvfs->TopClockReadback);
+    const ULONG con0 = READ_REGISTER_ULONG((PULONG)(dvfs->ApmixedReadback + soc->MfPllConOfs[0]));
+    const ULONG con1 = READ_REGISTER_ULONG((PULONG)(dvfs->ApmixedReadback + soc->MfPllConOfs[1]));
+    const ULONG con3 = READ_REGISTER_ULONG((PULONG)(dvfs->ApmixedReadback + soc->MfPllConOfs[3]));
+    const ULONG owner = READ_REGISTER_ULONG((PULONG)(dvfs->ApmixedReadback + MFG_FHCTL_OWNER_OFFSET));
+    const ULONG mode = READ_REGISTER_ULONG((PULONG)(dvfs->ApmixedReadback + MFG_FHCTL_CONFIG_OFFSET)) &
+                       MFG_FHCTL_MODE_MASK;
+    const ULONG segment = READ_REGISTER_ULONG(dvfs->SegmentReadback);
+    MALI_KMD_PWR_STATUS power;
+    MaliHwGetPwrStatus(adapter->Hardware, &power);
+    if (before != MFG_MUX || READ_REGISTER_ULONG((PULONG)dvfs->TopClockReadback) != before ||
+        !power.Powered || (segment & 0xffu) || (con3 & 3u) != 1u ||
+        (owner & (1u << MTK_FHCTL_PLL_ID)) ||
+        (mode != 0 && mode != MFG_FHCTL_DFS_MODE) || !MaliMt6789PllHz(con0, con1))
+        return 0;
+    return con1 & MFG_RATE_MASK;
+}
+
+/* Open for each query so a provider restart can replace the named object. */
+static NTSTATUS ReadRails(MALI_MT6789_DVFS *dvfs, RENNSPROJECT_MT6789_GPU_RAILS_QUERY *rails)
+{
+    if (MaliLoadPowerBlocked((UINT32)ReadAcquire(&dvfs->PowerMode)) || KeReadStateEvent(&dvfs->StopEvent))
+        return STATUS_CANCELLED;
+
+    DECLARE_CONST_UNICODE_STRING(name, RENNSPROJECT_MT6789_GPU_RAILS_CALLBACK);
+    OBJECT_ATTRIBUTES attributes;
+    InitializeObjectAttributes(&attributes, (PUNICODE_STRING)&name,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    PCALLBACK_OBJECT callback;
+    const NTSTATUS status = ExCreateCallback(&callback, &attributes, FALSE, FALSE);
+    if (!NT_SUCCESS(status))
+        return status;
+    *rails = (RENNSPROJECT_MT6789_GPU_RAILS_QUERY){.Size = sizeof(*rails), .Status = STATUS_DEVICE_NOT_READY};
+    ExNotifyCallback(callback, rails, NULL);
+    ObDereferenceObject(callback);
+    if (MaliLoadPowerBlocked((UINT32)ReadAcquire(&dvfs->PowerMode)) || KeReadStateEvent(&dvfs->StopEvent))
+        return STATUS_CANCELLED;
+    if (rails->Status != STATUS_SUCCESS)
+        return rails->Status;
+    if (rails->Size != sizeof(*rails) || !rails->SampleQpc)
+        return STATUS_DEVICE_DATA_ERROR;
+    if (rails->VgpuSetUv != QUALIFIED_RAIL_UV || rails->VsramActiveUv != QUALIFIED_RAIL_UV)
+        return STATUS_DEVICE_NOT_READY;
+    return STATUS_SUCCESS;
+}
+
+static UINT64 BoostDeadline(MTK_WDDM_DEVICE_EXTENSION *adapter, UINT32 powerMode, UINT64 now)
+{
+    const MALI_MT6789_DVFS_THERMAL *thermal = &adapter->DvfsThermal;
+    KIRQL irql;
+    KeAcquireSpinLock(&adapter->Dvfs.Lock, &irql);
+    const UINT64 deadline = thermal->PowerMode == powerMode && thermal->BoostDeadline > now ?
+                            thermal->BoostDeadline : 0;
+    KeReleaseSpinLock(&adapter->Dvfs.Lock, irql);
+    return deadline;
+}
+
+static void QueryThermalCallback(PCWSTR callbackName, MTK_GPU_THERMAL_TIMED_SAMPLE *temperature)
+{
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, callbackName);
+    OBJECT_ATTRIBUTES attributes;
+    InitializeObjectAttributes(&attributes, &name,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    PCALLBACK_OBJECT callback;
+    if (NT_SUCCESS(ExCreateCallback(&callback, &attributes, FALSE, FALSE))) {
+        ExNotifyCallback(callback, temperature, NULL);
+        ObDereferenceObject(callback);
+    }
+}
+
+static bool RefreshThermalGate(MTK_WDDM_DEVICE_EXTENSION *adapter, UINT32 powerMode)
+{
+    MALI_MT6789_DVFS *dvfs = &adapter->Dvfs;
+    MALI_MT6789_DVFS_THERMAL *thermal = &adapter->DvfsThermal;
+    MTK_GPU_THERMAL_TIMED_SAMPLE temperature = {
+        .Sensor = {.Size = sizeof(temperature), .Version = 2, .Status = MtkGpuThermalNotSampling}
+    };
+    QueryThermalCallback(MTK_GPU_THERMAL_CALLBACK, &temperature);
+    if (temperature.Sensor.Status != MtkGpuThermalValid) {
+        temperature = (MTK_GPU_THERMAL_TIMED_SAMPLE){
+            .Sensor = {.Size = sizeof(temperature), .Version = 2, .Status = MtkGpuThermalNotSampling}
+        };
+        QueryThermalCallback(MTK_GPU_THERMAL_CALLBACK_COMPAT, &temperature);
+    }
+
+    const UINT64 now = KeQueryPerformanceCounter(NULL).QuadPart;
+    KIRQL irql;
+    KeAcquireSpinLock(&dvfs->Lock, &irql);
+    const UINT64 previous = thermal->PowerMode == powerMode ? thermal->BoostDeadline : 0;
+    UINT64 deadline = 0;
+    if (temperature.Sensor.Size == sizeof(temperature) && temperature.Sensor.Version == 2 &&
+        temperature.Sensor.Status == MtkGpuThermalValid && temperature.Reserved == 0 &&
+        powerMode == (UINT32)ReadAcquire(&dvfs->PowerMode)) {
+        const INT32 maxMilliC = temperature.Sensor.MilliC1 >= temperature.Sensor.MilliC2
+            ? temperature.Sensor.MilliC1 : temperature.Sensor.MilliC2;
+        if (maxMilliC > 0 && maxMilliC < 150000)
+            InterlockedExchange(&thermal->LastTempDeciC, (LONG)(maxMilliC / 100));
+        deadline = MtkGpuBoostDeadline(previous, now, temperature.SampleQpc, thermal->MaxAgeQpc,
+                                       temperature.Sensor.MilliC1, temperature.Sensor.MilliC2);
+    }
+    thermal->PowerMode = powerMode;
+    thermal->BoostDeadline = deadline;
+    KeReleaseSpinLock(&dvfs->Lock, irql);
+    return deadline != 0;
+}
+
+static uint32_t ReadMailbox(const void *context, uint32_t address)
+{
+    const MALI_MT6789_DVFS *dvfs = context;
+    for (UINT i = 0; i < ARRAYSIZE(MailboxResources); ++i) {
+        if (MailboxResources[i].Address == address && MailboxResources[i].Protection == PAGE_READONLY)
+            return READ_REGISTER_ULONG(dvfs->Mailbox[i]);
+    }
+    return UINT32_MAX;
+}
+
+static void WriteMailbox(const void *context, uint32_t address, uint32_t value)
+{
+    const MALI_MT6789_DVFS *dvfs = context;
+    if (address >= MTK_FHCTL_TX && address < MTK_FHCTL_TX + MailboxResources[Tx].Length) {
+        WRITE_REGISTER_ULONG((PULONG)((PUCHAR)dvfs->Mailbox[Tx] + address - MTK_FHCTL_TX), value);
+    } else if (address == MTK_FHCTL_SET) {
+        WRITE_REGISTER_ULONG(dvfs->Mailbox[Set], value);
+    } else if (address == MTK_FHCTL_CLEAR) {
+        WRITE_REGISTER_ULONG(dvfs->Mailbox[Clear], value);
+    }
+}
+
+static void StallMailbox(const void *context, uint32_t microseconds)
+{
+    UNREFERENCED_PARAMETER(context);
+    KeStallExecutionProcessor(microseconds);
+}
+
+static UINT32 HardwareSubmissions(const MALI_WDDM_ENGINE_STATE *engine)
+{
+    return (UINT32)ReadAcquire(&engine->HardwareAdmissions);
+}
+
+static NTSTATUS TransportStatus(MTK_FHCTL_RESULT result)
+{
+    switch (result) {
+    case MtkFhctlOk: return STATUS_SUCCESS;
+    case MtkFhctlBusy: return STATUS_DEVICE_BUSY;
+    case MtkFhctlTimeout: return STATUS_IO_TIMEOUT;
+    default: return STATUS_IO_DEVICE_ERROR;
+    }
+}
+
+/* Only the governor prepares requests. The same lock hands the channel
+ * from its tag query to the render worker's committed DFS request. */
+static bool CanPrepare(MALI_MT6789_DVFS *dvfs, bool discardPrepared)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&dvfs->Lock, &irql);
+    if (discardPrepared)
+        dvfs->Prepared.ToRate = 0;
+    const bool available = !MaliLoadPowerBlocked((UINT32)ReadAcquire(&dvfs->PowerMode)) && !dvfs->Report.Faulted &&
+                           !dvfs->Prepared.ToRate && !dvfs->Committing;
+    KeReleaseSpinLock(&dvfs->Lock, irql);
+    return available;
+}
+
+static ULONG TargetRate(const MALI_MT6789_DVFS *dvfs, ULONG current, MALI_LOAD_DECISION decision)
+{
+    /* Fast 3-tier stock 850 mV ramp (390 -> 790 -> 990 MHz): jumps straight to
+     * 790 MHz on first busy frame and 990 MHz on second frame, avoiding 300ms
+     * ramp stalls during Start Menu / desktop UI animations. */
+    static const uint32_t WideTiersHz[] = { 990000000u, 790000000u, 390000000u };
+    const bool wide = dvfs->PostdividerWrite != NULL;
+    if (!wide) {
+        const ULONG low = MtkNominalMfgRate(QUALIFIED_LOW_HZ, QUALIFIED_RAIL_UV, QUALIFIED_RAIL_UV);
+        const ULONG high = MtkNominalMfgRate(QUALIFIED_HIGH_HZ, QUALIFIED_RAIL_UV, QUALIFIED_RAIL_UV);
+        if (current != low && current != high)
+            return 0;
+        return MaliLoadIsDownshift(decision) ? low : high;
+    }
+
+    const ULONG low = MtkNominalMfgRate(QUALIFIED_LOW_HZ, QUALIFIED_RAIL_UV, QUALIFIED_RAIL_UV);
+    const ULONG highest = MtkNominalMfgRate(WideTiersHz[0], QUALIFIED_RAIL_UV, QUALIFIED_RAIL_UV);
+    if (!low || !highest)
+        return 0;
+
+    /* Verify current is a valid qualified 850 mV stock OPP rate. */
+    uint32_t currentHz = 0;
+    for (UINT i = 0; i < ARRAYSIZE(MtkNominalGpuOpps); ++i) {
+        const MTK_GPU_OPP *opp = &MtkNominalGpuOpps[i];
+        if (opp->Hz <= POSTDIV_CAP_HZ &&
+            MtkMfgRateForOpp(opp, QUALIFIED_RAIL_UV, QUALIFIED_RAIL_UV) == current) {
+            currentHz = opp->Hz;
+            break;
+        }
+    }
+    if (!currentHz)
+        return 0;
+    if (MaliLoadIsDownshift(decision))
+        return low;
+    if (decision == MaliLoadRaiseQueue)
+        return highest;
+
+    /* Step briskly through the stock 850 mV tiers (390->790->990 MHz). */
+    for (UINT i = ARRAYSIZE(WideTiersHz); i > 0; --i) {
+        if (WideTiersHz[i - 1] > currentHz)
+            return MtkNominalMfgRate(WideTiersHz[i - 1], QUALIFIED_RAIL_UV, QUALIFIED_RAIL_UV);
+    }
+    return highest;
+}
+
+static bool PrepareHop(MTK_WDDM_DEVICE_EXTENSION *adapter, const MALI_LOAD_REQUEST *load)
+{
+    MALI_MT6789_DVFS *dvfs = &adapter->Dvfs;
+    const ULONG rate = ReadMfgRate(adapter);
+    const ULONG target = TargetRate(dvfs, rate, load->Decision);
+    MALI_MT6789_HOP hop = {0};
+    NTSTATUS status = STATUS_DEVICE_NOT_READY;
+    bool faulted = false;
+
+    if (target && rate == target) {
+        status = STATUS_SUCCESS;
+    } else if (target) {
+        RENNSPROJECT_MT6789_GPU_RAILS_QUERY rails;
+        const NTSTATUS railStatus = ReadRails(dvfs, &rails);
+        if (railStatus == STATUS_SUCCESS) {
+            /* The battery callback runs before taking SubmitMutex. The FHCTL
+             * exchange uses the same mutex as commit and hardware teardown. */
+            status = STATUS_RETRY;
+            if (ExTryToAcquireFastMutex(&adapter->Engine.SubmitMutex)) {
+                const UINT64 now = KeQueryPerformanceCounter(NULL).QuadPart;
+                const UINT64 thermalLimit = MaliLoadIsDownshift(load->Decision) ? UINT64_MAX :
+                                            BoostDeadline(adapter, load->PowerMode, now);
+                if (!adapter->Engine.StopWorker &&
+                    MaliLoadRequestInPowerMode(load, (UINT32)ReadAcquire(&dvfs->PowerMode)) &&
+                    rails.SampleQpc && rails.SampleQpc <= now &&
+                    now - rails.SampleQpc < dvfs->RailAgeQpc && now < load->ValidUntilQpc &&
+                    now < thermalLimit &&
+                    ReadMfgRate(adapter) == rate) {
+                    const MTK_FHCTL_IO mailbox = {dvfs, ReadMailbox, WriteMailbox, StallMailbox};
+                    const uint32_t query[MTK_FHCTL_TX_WORDS] = {MTK_FHCTL_GET_TRANSACTION_ID};
+                    uint32_t tag;
+                    status = TransportStatus(MtkFhctlExchange(&mailbox, query, &tag));
+                    if (NT_SUCCESS(status)) {
+                        hop = (MALI_MT6789_HOP){*load, rate, target, tag ^ 1u};
+                        hop.Load.ValidUntilQpc = min(load->ValidUntilQpc, rails.SampleQpc + dvfs->RailAgeQpc);
+                    hop.Load.ValidUntilQpc = min(hop.Load.ValidUntilQpc, thermalLimit);
+                        if ((UINT64)KeQueryPerformanceCounter(NULL).QuadPart >= hop.Load.ValidUntilQpc) {
+                            hop.ToRate = 0;
+                            status = STATUS_RETRY;
+                        }
+                    } else {
+                        faulted = status != STATUS_DEVICE_BUSY;
+                    }
+                }
+                ExReleaseFastMutex(&adapter->Engine.SubmitMutex);
+            }
+        } else {
+            status = railStatus;
+        }
+    }
+
+    KIRQL irql;
+    KeAcquireSpinLock(&dvfs->Lock, &irql);
+    if (hop.ToRate && (adapter->Engine.StopWorker ||
+        !MaliLoadRequestInPowerMode(load, (UINT32)ReadAcquire(&dvfs->PowerMode)))) {
+        hop.ToRate = 0;
+        status = STATUS_RETRY;
+    }
+    dvfs->Prepared = hop;
+    dvfs->Report.SelectedHz = MaliMt6789PllHz(1, rate);
+    dvfs->Report.LastStatus = (UINT32)status;
+    dvfs->Report.Faulted |= faulted;
+    KeReleaseSpinLock(&dvfs->Lock, irql);
+    if (hop.ToRate)
+        KeSetEvent(&adapter->Engine.WakeWorker, IO_NO_INCREMENT, FALSE);
+    return faulted || (target && (rate == target || (dvfs->PostdividerWrite && hop.ToRate)));
+}
+
+static VOID ClockWorker(PVOID context)
+{
+    MTK_WDDM_DEVICE_EXTENSION *adapter = context;
+    MALI_MT6789_DVFS *dvfs = &adapter->Dvfs;
+    const MALI_WDDM_ENGINE_STATE *engine = &adapter->Engine;
+    MALI_LOAD_POLICY policy = {0};
+    MALI_WDDM_LOAD_DIAG_INFO previous = {0};
+    MALI_LOAD_REQUEST wanted = {0};
+    UINT32 previousPowerMode = 0;
+
+    KeLeaveCriticalRegion();
+    while (KeWaitForSingleObject(&dvfs->StopEvent, Executive, KernelMode, FALSE,
+                                 &dvfs->Period) == STATUS_TIMEOUT && !engine->StopWorker) {
+        const UINT32 powerMode = (UINT32)ReadAcquire(&dvfs->PowerMode);
+        const UINT32 submissions = HardwareSubmissions(engine);
+        MALI_WDDM_LOAD_DIAG_INFO sample;
+        if (powerMode != previousPowerMode || MaliLoadPowerBlocked(powerMode) ||
+            !NT_SUCCESS(MaliWddmSnapshotLoad(adapter, &sample))) {
+            previousPowerMode = powerMode;
+            wanted = (MALI_LOAD_REQUEST){0};
+            previous = (MALI_WDDM_LOAD_DIAG_INFO){0};
+            policy = (MALI_LOAD_POLICY){0};
+            CanPrepare(dvfs, true);
+            continue;
+        }
+
+        const bool allowBoost = RefreshThermalGate(adapter, powerMode);
+        const MALI_LOAD_DECISION decision = allowBoost ?
+            MaliEvaluateLoadForPeriod(&policy, &previous, &sample, dvfs->FrameQpc) : MaliLoadLowerThermal;
+        previous = sample;
+        if (!allowBoost)
+            policy = (MALI_LOAD_POLICY){0};
+        if (decision != MaliLoadHold) {
+            wanted = (MALI_LOAD_REQUEST){
+                .ValidUntilQpc = sample.SampleQpc + 4 * dvfs->FrameQpc,
+                .Epoch = sample.Epoch,
+                .HardwareSubmissions = submissions,
+                .Decision = decision,
+                .PowerMode = powerMode
+            };
+        }
+        const bool valid = MaliLoadRequestCurrent(&wanted, sample.SampleQpc, sample.Epoch,
+                                                   (UINT32)ReadAcquire(&dvfs->PowerMode),
+                                                   submissions, sample.QueuedHardwareJobs);
+        if (CanPrepare(dvfs, !valid || decision != MaliLoadHold) && valid &&
+            PrepareHop(adapter, &wanted))
+            wanted = (MALI_LOAD_REQUEST){0};
+        if (!valid)
+            wanted = (MALI_LOAD_REQUEST){0};
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static NTSTATUS SubmitRate(const MTK_FHCTL_IO *mailbox, ULONG rate, ULONG tag)
+{
+    const uint32_t request[MTK_FHCTL_TX_WORDS] = {
+        [0] = MTK_FHCTL_GENERAL_DFS,
+        [1] = MTK_FHCTL_PLL_ID,
+        [2] = rate & MTK_MFG_PCW_MASK,
+        [3] = (rate & MTK_MFG_POSTDIV_MASK) >> MTK_MFG_POSTDIV_SHIFT,
+        [8] = tag,
+    };
+    return TransportStatus(MtkFhctlSubmit(mailbox, request));
+}
+
+static ULONG IntermediateRate(const MALI_MT6789_HOP *hop)
+{
+    /* MCUPM leaves the divider alone. The intermediate state keeps /4
+     * with the /2 endpoint's PCW, in either direction. */
+    const ULONG divide = max(hop->FromRate & MTK_MFG_POSTDIV_MASK,
+                             hop->ToRate & MTK_MFG_POSTDIV_MASK);
+    if (divide == 0 || !((hop->FromRate ^ hop->ToRate) & MTK_MFG_POSTDIV_MASK))
+        return 0;
+    const ULONG pcw = (hop->FromRate & MTK_MFG_POSTDIV_MASK) == divide ?
+                     hop->ToRate : hop->FromRate;
+    return divide | (pcw & MTK_MFG_PCW_MASK);
+}
+
+static bool MailboxIdle(const MALI_MT6789_DVFS *dvfs)
+{
+    return !(ReadMailbox(dvfs, MTK_FHCTL_SEND) & MTK_FHCTL_TX_MASK) &&
+           !(ReadMailbox(dvfs, MTK_FHCTL_RECEIVE) & MTK_FHCTL_RX_MASK);
+}
+
+/* The caller owns SubmitMutex. Require an idle channel and the exact
+ * pre-write register, and preserve all fields outside the stock divider. */
+static bool WritePostdivider(MTK_WDDM_DEVICE_EXTENSION *adapter, ULONG expected, ULONG target)
+{
+    MALI_MT6789_DVFS *dvfs = &adapter->Dvfs;
+    if (!dvfs->PostdividerWrite || ((expected ^ target) & ~MTK_MFG_POSTDIV_MASK) ||
+        !MailboxIdle(dvfs) || ReadMfgRate(adapter) != expected)
+        return false;
+    const ULONG con1 = READ_REGISTER_ULONG(dvfs->PostdividerWrite);
+    if ((con1 & MFG_RATE_MASK) != expected)
+        return false;
+    WRITE_REGISTER_ULONG(dvfs->PostdividerWrite,
+                         (con1 & ~MTK_MFG_POSTDIV_MASK) | (target & MTK_MFG_POSTDIV_MASK));
+    return true;
+}
+
+/* SubmitMutex covers the idle check, one bounded hardware transaction and
+ * its readback. The battery and ACPI paths never execute in this section. */
+void MaliMt6789DvfsCommitPrepared(MTK_WDDM_DEVICE_EXTENSION *adapter)
+{
+    MALI_MT6789_DVFS *dvfs = &adapter->Dvfs;
+    MALI_WDDM_ENGINE_STATE *engine = &adapter->Engine;
+    MALI_MT6789_HOP hop;
+    KIRQL irql;
+    KeAcquireSpinLock(&dvfs->Lock, &irql);
+    hop = dvfs->Prepared;
+    if (!hop.ToRate) {
+        KeReleaseSpinLock(&dvfs->Lock, irql);
+        return;
+    }
+    dvfs->Committing = true;
+    dvfs->Prepared.ToRate = 0;
+    KeReleaseSpinLock(&dvfs->Lock, irql);
+
+    NTSTATUS status = STATUS_RETRY;
+    ULONG rate = 0;
+    bool faulted = false;
+    const UINT32 powerMode = (UINT32)ReadAcquire(&dvfs->PowerMode);
+    if (!engine->StopWorker && engine->Registers && engine->State == MaliEngineIdle &&
+        MaliLoadRequestInPowerMode(&hop.Load, powerMode)) {
+        rate = ReadMfgRate(adapter);
+        status = STATUS_DEVICE_NOT_READY;
+        if (rate == hop.FromRate && MaliWddmClockSlotsIdle(adapter)) {
+            const MTK_FHCTL_IO mailbox = {dvfs, ReadMailbox, WriteMailbox, StallMailbox};
+            const ULONG intermediate = IntermediateRate(&hop);
+            const bool lowers = MaliLoadIsDownshift(hop.Load.Decision);
+            const bool dividerFirst = intermediate && lowers;
+            bool dividerWritten = false, submitted = false, verified = false;
+            /* Serialize admission with the first clock change. A downshift
+             * that has changed the divider must finish even if a new job
+             * queues during settling. SubmitMutex keeps hardware idle. */
+            KeAcquireSpinLock(&engine->QueueLock, &irql);
+            status = STATUS_RETRY;
+            const UINT64 now = KeQueryPerformanceCounter(NULL).QuadPart;
+            if ((lowers || BoostDeadline(adapter, powerMode, now)) &&
+                MaliLoadRequestCurrent(&hop.Load, now,
+                                       engine->Load.Epoch, powerMode, HardwareSubmissions(engine),
+                                       engine->PendingCount + (InterlockedCompareExchange(&engine->NextReady, 0, 0) ? 1u : 0u))) {
+                if (dividerFirst) {
+                    dividerWritten = WritePostdivider(adapter, hop.FromRate, intermediate);
+                } else {
+                    status = SubmitRate(&mailbox, hop.ToRate, hop.Tag);
+                    submitted = NT_SUCCESS(status);
+                }
+            }
+            KeReleaseSpinLock(&engine->QueueLock, irql);
+            if (dividerWritten) {
+                KeStallExecutionProcessor(POSTDIV_SETTLE_US);
+                status = ReadMfgRate(adapter) == intermediate ?
+                         SubmitRate(&mailbox, hop.ToRate, hop.Tag) : STATUS_IO_DEVICE_ERROR;
+                submitted = NT_SUCCESS(status);
+            }
+            if (submitted) {
+                uint32_t reply;
+                status = TransportStatus(MtkFhctlWait(&mailbox, &reply));
+                verified = NT_SUCCESS(status) && reply == hop.Tag;
+                rate = verified ? ReadMfgRate(adapter) : 0;
+                if (verified && intermediate && !dividerFirst) {
+                    if (rate != intermediate ||
+                        (UINT64)KeQueryPerformanceCounter(NULL).QuadPart >= hop.Load.ValidUntilQpc ||
+                        !WritePostdivider(adapter, intermediate, hop.ToRate)) {
+                        status = STATUS_IO_DEVICE_ERROR;
+                    } else {
+                        KeStallExecutionProcessor(POSTDIV_SETTLE_US);
+                        rate = ReadMfgRate(adapter);
+                    }
+                }
+                if (NT_SUCCESS(status) && rate != hop.ToRate)
+                    status = STATUS_IO_DEVICE_ERROR;
+            }
+            if ((dividerWritten || submitted) && !NT_SUCCESS(status)) {
+                dvfs->Uncertain = hop;
+                dvfs->RequestIssued = submitted;
+                dvfs->ReplyVerified = verified;
+                InterlockedExchange(&engine->State, MaliEngineResetRequired);
+                faulted = true;
+            }
+        }
+    }
+
+    KeAcquireSpinLock(&dvfs->Lock, &irql);
+    if (NT_SUCCESS(status)) {
+        if (MaliLoadIsDownshift(hop.Load.Decision))
+            ++dvfs->Report.Downs;
+        else
+            ++dvfs->Report.Ups;
+    }
+    if (rate || faulted)
+        dvfs->Report.SelectedHz = faulted ? 0 : MaliMt6789PllHz(1, rate);
+    dvfs->Report.LastStatus = (UINT32)status;
+    dvfs->Report.Faulted |= faulted;
+    dvfs->Committing = false;
+    KeReleaseSpinLock(&dvfs->Lock, irql);
+}
+
+static ULONG RecoverIntermediateRate(MTK_WDDM_DEVICE_EXTENSION *adapter, ULONG rate,
+                                     const MTK_FHCTL_IO *mailbox)
+{
+    MALI_MT6789_DVFS *dvfs = &adapter->Dvfs;
+    const ULONG low = MtkNominalMfgRate(QUALIFIED_LOW_HZ, QUALIFIED_RAIL_UV, QUALIFIED_RAIL_UV);
+    if (!low || !rate || rate != IntermediateRate(&dvfs->Uncertain) ||
+        ((low ^ rate) & MTK_MFG_POSTDIV_MASK) ||
+        !adapter->Engine.Registers || !MaliWddmClockSlotsIdle(adapter))
+        return 0;
+
+    /* Recover to the /4 floor at a lower PCW. Do not complete a stale
+     * boost after the rail sample has expired. Claim a fresh tag when
+     * the first divider write took effect without a submitted command. */
+    uint32_t tag = dvfs->Uncertain.Tag;
+    if (!dvfs->RequestIssued) {
+        const uint32_t query[MTK_FHCTL_TX_WORDS] = {MTK_FHCTL_GET_TRANSACTION_ID};
+        if (MtkFhctlExchange(mailbox, query, &tag) != MtkFhctlOk)
+            return 0;
+    }
+    if (ReadMfgRate(adapter) != rate || !NT_SUCCESS(SubmitRate(mailbox, low, tag ^ 1u)))
+        return 0;
+
+    dvfs->Uncertain.FromRate = rate;
+    dvfs->Uncertain.ToRate = low;
+    dvfs->Uncertain.Tag = tag ^ 1u;
+    dvfs->RequestIssued = true;
+    uint32_t reply;
+    dvfs->ReplyVerified = MtkFhctlWait(mailbox, &reply) == MtkFhctlOk &&
+                          reply == dvfs->Uncertain.Tag;
+    return dvfs->ReplyVerified && ReadMfgRate(adapter) == low ? low : 0;
+}
+
+/* SubmitMutex also covers timeout recovery. A timed-out command owns any
+ * late acknowledgement. A plain doorbell-idle sample cannot prove it ran. */
+bool MaliMt6789DvfsClockKnown(MTK_WDDM_DEVICE_EXTENSION *adapter)
+{
+    MALI_MT6789_DVFS *dvfs = &adapter->Dvfs;
+    if (!dvfs->Uncertain.ToRate)
+        return true;
+    if (!dvfs->ApmixedReadback)
+        return false;
+
+    const MTK_FHCTL_IO mailbox = {dvfs, ReadMailbox, WriteMailbox, StallMailbox};
+    if (dvfs->RequestIssued && !dvfs->ReplyVerified) {
+        uint32_t reply;
+        dvfs->ReplyVerified = MtkFhctlTryReceive(&mailbox, &reply) == MtkFhctlOk &&
+                              reply == dvfs->Uncertain.Tag;
+    }
+    if (dvfs->RequestIssued && !dvfs->ReplyVerified)
+        return false;
+    if (!MailboxIdle(dvfs))
+        return false;
+
+    ULONG rate = ReadMfgRate(adapter);
+    if ((rate != dvfs->Uncertain.FromRate && rate != dvfs->Uncertain.ToRate) ||
+        !TargetRate(dvfs, rate, MaliLoadLowerIdle))
+        rate = RecoverIntermediateRate(adapter, rate, &mailbox);
+    if (!rate)
+        return false;
+    dvfs->Uncertain.ToRate = 0;
+    KIRQL irql;
+    KeAcquireSpinLock(&dvfs->Lock, &irql);
+    dvfs->Report.SelectedHz = MaliMt6789PllHz(1, rate);
+    KeReleaseSpinLock(&dvfs->Lock, irql);
+    return true;
+}
+
+static void SetQuiesced(MALI_MT6789_DVFS *dvfs, bool enabled)
+{
+    const UINT32 mode = (UINT32)ReadAcquire(&dvfs->PowerMode);
+    InterlockedExchange(&dvfs->PowerMode, (LONG)MaliLoadSetPowerFlag(mode, MaliLoadPowerQuiesced, enabled));
+}
+
+/* SubmitMutex excludes DFS commit during the power transition. A governor
+ * already fetching rails can finish its read but cannot publish a hop. */
+bool MaliMt6789DvfsQuiesce(MTK_WDDM_DEVICE_EXTENSION *adapter)
+{
+    if (!MaliMt6789DvfsClockKnown(adapter))
+        return false;
+
+    SetQuiesced(&adapter->Dvfs, true);
+    (VOID)CanPrepare(&adapter->Dvfs, true);
+    return true;
+}
+
+/* Called under SubmitMutex on D0, or before starting the governor. */
+void MaliMt6789DvfsResume(MTK_WDDM_DEVICE_EXTENSION *adapter)
+{
+    SetQuiesced(&adapter->Dvfs, false);
+}
+
+static PVOID MapClockRange(ULONGLONG address, ULONG length, ULONG protection)
+{
+    PHYSICAL_ADDRESS start = {.QuadPart = address};
+    return MmMapIoSpaceEx(start, length, protection | PAGE_NOCACHE);
+}
+
+void MaliMt6789DvfsStop(MTK_WDDM_DEVICE_EXTENSION *adapter)
+{
+    MALI_MT6789_DVFS *dvfs = &adapter->Dvfs;
+    if (dvfs->Worker) {
+        KeSetEvent(&dvfs->StopEvent, IO_NO_INCREMENT, FALSE);
+        ZwWaitForSingleObject(dvfs->Worker, FALSE, NULL);
+        ZwClose(dvfs->Worker);
+        dvfs->Worker = NULL;
+    }
+    /* The render worker has already joined, or startup failed before a
+     * prepared hop could be published. Neither thread can use these maps. */
+    for (UINT i = 0; i < ARRAYSIZE(MailboxResources); ++i) {
+        if (dvfs->Mailbox[i]) {
+            MmUnmapIoSpace(dvfs->Mailbox[i], MailboxResources[i].Length);
+            dvfs->Mailbox[i] = NULL;
+        }
+    }
+    if (dvfs->ApmixedReadback) {
+        MmUnmapIoSpace(dvfs->ApmixedReadback, adapter->Hardware->Soc->Regions[MTK_REGION_APMIXED].Size);
+        dvfs->ApmixedReadback = NULL;
+    }
+    if (dvfs->TopClockReadback) {
+        MmUnmapIoSpace(dvfs->TopClockReadback, sizeof(ULONG));
+        dvfs->TopClockReadback = NULL;
+    }
+    if (dvfs->SegmentReadback) {
+        MmUnmapIoSpace(dvfs->SegmentReadback, sizeof(ULONG));
+        dvfs->SegmentReadback = NULL;
+    }
+    if (dvfs->PostdividerWrite) {
+        MmUnmapIoSpace(dvfs->PostdividerWrite, MTK_MFG_POSTDIV_BYTES);
+        dvfs->PostdividerWrite = NULL;
+    }
+
+    KIRQL irql;
+    KeAcquireSpinLock(&dvfs->Lock, &irql);
+    dvfs->Prepared = (MALI_MT6789_HOP){0};
+    dvfs->Report.Armed = 0;
+    dvfs->Report.SelectedHz = 0;
+    KeReleaseSpinLock(&dvfs->Lock, irql);
+}
+
+void MaliMt6789DvfsStart(MTK_WDDM_DEVICE_EXTENSION *adapter)
+{
+    MALI_MT6789_DVFS *dvfs = &adapter->Dvfs;
+    const MTK_GPU_SOC_DESC *soc = adapter->Hardware->Soc;
+    const DXGKRNL_INTERFACE *dxgk = &adapter->DxgkInterface;
+    DXGK_DEVICE_INFO info = {0};
+    LARGE_INTEGER frequency;
+    KeQueryPerformanceCounter(&frequency);
+    const D3DDDI_RATIONAL refresh = adapter->PrimaryMode.RefreshRate;
+    if (dvfs->Report.Faulted || soc->SocId != MALI_SOC_MT6789 ||
+        !refresh.Numerator || !refresh.Denominator || frequency.QuadPart <= 0 ||
+        (UINT64)frequency.QuadPart > MAXULONGLONG / refresh.Denominator ||
+        !dxgk->DxgkCbGetDeviceInformation ||
+        !NT_SUCCESS(dxgk->DxgkCbGetDeviceInformation(dxgk->DeviceHandle, &info)) ||
+        info.PhysicalDeviceObject != adapter->PhysicalDeviceObject ||
+        !info.TranslatedResourceList || info.TranslatedResourceList->Count != 1)
+        return;
+
+    dvfs->FrameQpc = (UINT64)frequency.QuadPart * refresh.Denominator / refresh.Numerator;
+    dvfs->RailAgeQpc = (UINT64)frequency.QuadPart / 50u;
+    adapter->DvfsThermal.MaxAgeQpc = (UINT64)frequency.QuadPart / 4u;
+    dvfs->Period.QuadPart = -(INT64)((10000000ull * refresh.Denominator) / refresh.Numerator);
+    if (!dvfs->FrameQpc || dvfs->FrameQpc > MAXULONGLONG / 90u ||
+        !dvfs->RailAgeQpc || !adapter->DvfsThermal.MaxAgeQpc || !dvfs->Period.QuadPart)
+        return;
+
+    const CM_PARTIAL_RESOURCE_LIST *resources = &info.TranslatedResourceList->List[0].PartialResourceList;
+    for (UINT i = 0; i < ARRAYSIZE(MailboxResources); ++i) {
+        ULONG matches = 0;
+        for (ULONG j = 0; j < resources->Count; ++j) {
+            const CM_PARTIAL_RESOURCE_DESCRIPTOR *r = &resources->PartialDescriptors[j];
+            const USHORT access = r->Flags & (CM_RESOURCE_MEMORY_READ_ONLY | CM_RESOURCE_MEMORY_WRITE_ONLY);
+            if (r->Type == CmResourceTypeMemory && r->u.Memory.Start.QuadPart == MailboxResources[i].Address &&
+                r->u.Memory.Length == MailboxResources[i].Length &&
+                access == (MailboxResources[i].Protection == PAGE_READONLY ?
+                           CM_RESOURCE_MEMORY_READ_ONLY : CM_RESOURCE_MEMORY_READ_WRITE))
+                ++matches;
+        }
+        if (matches != 1)
+            goto fail;
+        dvfs->Mailbox[i] = MapClockRange(MailboxResources[i].Address, MailboxResources[i].Length,
+                                         MailboxResources[i].Protection);
+        if (!dvfs->Mailbox[i])
+            goto fail;
+    }
+
+    dvfs->ApmixedReadback = MapClockRange(soc->Regions[MTK_REGION_APMIXED].Base,
+                                          soc->Regions[MTK_REGION_APMIXED].Size, PAGE_READONLY);
+    dvfs->TopClockReadback = MapClockRange(soc->Regions[MTK_REGION_TOPCKGEN].Base + TOP_CFG4_OFFSET,
+                                          sizeof(ULONG), PAGE_READONLY);
+    dvfs->SegmentReadback = MapClockRange(MTK_FHCTL_SEGMENT_FUSE, sizeof(ULONG), PAGE_READONLY);
+    if (!dvfs->ApmixedReadback || !dvfs->TopClockReadback || !dvfs->SegmentReadback)
+        goto fail;
+
+    ULONG postdivMatches = 0;
+    for (ULONG i = 0; i < resources->Count; ++i) {
+        const CM_PARTIAL_RESOURCE_DESCRIPTOR *r = &resources->PartialDescriptors[i];
+        if (r->Type != CmResourceTypeMemory || r->u.Memory.Start.QuadPart != MTK_MFG_POSTDIV_ADDRESS)
+            continue;
+        if (++postdivMatches != 1 || r->u.Memory.Length != MTK_MFG_POSTDIV_BYTES ||
+            (r->Flags & (CM_RESOURCE_MEMORY_READ_ONLY | CM_RESOURCE_MEMORY_WRITE_ONLY)) ||
+            r->ShareDisposition == CmResourceShareShared)
+            goto fail;
+    }
+    if (postdivMatches) {
+        if (soc->Regions[MTK_REGION_APMIXED].Base + soc->MfPllConOfs[1] != MTK_MFG_POSTDIV_ADDRESS)
+            goto fail;
+        dvfs->PostdividerWrite = MapClockRange(MTK_MFG_POSTDIV_ADDRESS, MTK_MFG_POSTDIV_BYTES,
+                                               PAGE_READWRITE);
+        if (!dvfs->PostdividerWrite)
+            goto fail;
+    }
+
+    const ULONG rate = ReadMfgRate(adapter);
+    if (!TargetRate(dvfs, rate, MaliLoadLowerIdle))
+        goto fail;
+
+    MaliMt6789DvfsResume(adapter);
+    KeInitializeEvent(&dvfs->StopEvent, NotificationEvent, FALSE);
+    KIRQL irql;
+    KeAcquireSpinLock(&dvfs->Lock, &irql);
+    adapter->DvfsThermal.BoostDeadline = 0;
+    dvfs->Report.Armed = 1;
+    dvfs->Report.LastStatus = STATUS_SUCCESS;
+    dvfs->Report.SelectedHz = MaliMt6789PllHz(1, rate);
+    dvfs->Report.Ups = 0;
+    dvfs->Report.Downs = 0;
+    KeReleaseSpinLock(&dvfs->Lock, irql);
+
+    OBJECT_ATTRIBUTES attributes;
+    InitializeObjectAttributes(&attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE worker;
+    if (NT_SUCCESS(PsCreateSystemThread(&worker, SYNCHRONIZE, &attributes,
+                                        NULL, NULL, ClockWorker, adapter))) {
+        dvfs->Worker = worker;
+        return;
+    }
+
+fail:
+    MaliMt6789DvfsStop(adapter);
+    KeAcquireSpinLock(&dvfs->Lock, &irql);
+    dvfs->Report.LastStatus = (UINT32)STATUS_DEVICE_NOT_READY;
+    KeReleaseSpinLock(&dvfs->Lock, irql);
+}
+
+NTSTATUS MaliMt6789DvfsQuery(MTK_WDDM_DEVICE_EXTENSION *adapter, MALI_WDDM_DVFS_DIAG_INFO *info)
+{
+    MALI_MT6789_DVFS *dvfs = &adapter->Dvfs;
+    KIRQL irql;
+    KeAcquireSpinLock(&dvfs->Lock, &irql);
+    const MALI_WDDM_DVFS_DIAG_INFO report = dvfs->Report;
+    KeReleaseSpinLock(&dvfs->Lock, irql);
+    info->Armed = report.Armed;
+    info->Faulted = report.Faulted;
+    info->LastStatus = report.LastStatus;
+    info->SelectedHz = adapter->Engine.Registers ? report.SelectedHz : 0;
+    info->Ups = report.Ups;
+    info->Downs = report.Downs;
+    return STATUS_SUCCESS;
+}
+
+UINT32 MaliMt6789DvfsGetLiveHz(const MTK_WDDM_DEVICE_EXTENSION *adapter)
+{
+    if (!adapter || !adapter->Engine.Registers)
+        return 0;
+    const MALI_MT6789_DVFS *dvfs = &adapter->Dvfs;
+    if (dvfs->ApmixedReadback && adapter->Hardware && adapter->Hardware->Soc) {
+        const MTK_GPU_SOC_DESC *soc = adapter->Hardware->Soc;
+        const ULONG con0 = READ_REGISTER_ULONG((PULONG)(dvfs->ApmixedReadback + soc->MfPllConOfs[0]));
+        const ULONG con1 = READ_REGISTER_ULONG((PULONG)(dvfs->ApmixedReadback + soc->MfPllConOfs[1]));
+        const UINT32 hz = MaliMt6789PllHz(con0, con1);
+        if (hz)
+            return hz;
+    }
+    return dvfs->Report.SelectedHz;
+}
+
+ULONG MaliMt6789DvfsGetLiveTempDeciC(const MTK_WDDM_DEVICE_EXTENSION *adapter)
+{
+    if (!adapter)
+        return 0;
+    const LONG deciC = InterlockedCompareExchange((volatile LONG *)&adapter->DvfsThermal.LastTempDeciC, 0, 0);
+    return deciC > 0 ? (ULONG)deciC : 0u;
+}

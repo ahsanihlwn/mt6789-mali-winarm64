@@ -1,0 +1,39 @@
+# BGRA8/ABGR8 integer nearest-neighbor scaler with opaque black letterbox/pillarbox.
+# r60/r61 contain global destination (x, y).
+# u3 = 64-bit DstBaseVa, u4 = 64-bit SrcBaseVa.
+# u5.w0 = DstWidth, u5.w1 = DstPitch (bytes).
+# u6.w0 = VpX,      u6.w1 = VpW.
+# u7.w0 = VpY,      u7.w1 = VpH.
+# u8.w0 = StepX,    u8.w1 = StepY  (16.16 fixed-point: (Src << 16) / Vp).
+# u9.w0 = SrcPitch, u9.w1 = BorderColor (0xFF000000).
+ICMP_OR.u32.ge.m1 r0, r60, u5.w0, 0x0
+BRANCHZ.reconverge r0^, offset:28
+IMUL.i32 r2, r61, u5.w1
+LSHIFT_OR.i32 r4, r60, 0x3020100.b22, 0x0
+IADD.u32 r4, r4^, r2^
+MOV.i32 r5, 0x0
+MOV.i32 r2, u3.w0
+MOV.i32 r3, u3.w1
+SHADDX.s64 [r2:r3], [r2^:r3^], [r4^:r5^], shift:0x0
+ISUB.u32 r0, r60^, u6.w0
+ISUB.u32 r1, r61^, u7.w0
+MOV.i32 r4, u9.w1
+ICMP_OR.u32.ge.m1 r5, r0, u6.w1, 0x0
+ICMP_OR.u32.ge.m1 r5, r1, u7.w1, r5^
+BRANCHZ.reconverge r5^, offset:14
+IMUL.i32 r0, r0^, u8.w0
+IMUL.i32 r1, r1^, u8.w1
+RSHIFT_OR.i32 r0, r0^, 0x13121110.b00, 0x0
+RSHIFT_OR.i32 r1, r1^, 0x13121110.b00, 0x0
+IMUL.i32 r1, r1^, u9.w0
+LSHIFT_OR.i32 r0, r0^, 0x3020100.b22, 0x0
+IADD.u32 r0, r0^, r1^
+MOV.i32 r1, 0x0
+MOV.i32 r4, u4.w0
+MOV.i32 r5, u4.w1
+SHADDX.s64 [r0:r1], [r4^:r5^], [r0^:r1^], shift:0x0
+LOAD.i32.unsigned.slot0 @r4, [r0^:r1^], offset:0
+NOP.wait0
+NOP.reconverge
+STORE.i32.slot0 @r4, [r2^:r3^], offset:0
+NOP.end

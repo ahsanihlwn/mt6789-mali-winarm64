@@ -1,0 +1,24 @@
+# BGRA8 affine present copy. r60/r61 contain global x/y.
+# u3/u4 hold 64-bit destination/source origins. u5 holds signed source steps.
+# u6.w0 is destination pitch in bytes and u6.w1 is the visible width in pixels.
+ICMP_OR.u32.ge.m1 r0, r60, u6.w1, 0x0
+BRANCHZ.reconverge r0^, offset:17
+IMUL.i32 r0, r60, u5.w0
+IMUL.i32 r1, r61, u5.w1
+IADD.u32 r0, r0^, r1^
+ARSHIFT_OR.i32 r1, r0, 0x1F1E1D1C.b33, 0x0
+MOV.i32 r2, u4.w0
+MOV.i32 r3, u4.w1
+SHADDX.s64 [r0:r1], [r2^:r3^], [r0^:r1^], shift:0x0
+IMUL.i32 r2, r61^, u6.w0
+LSHIFT_OR.i32 r4, r60^, 0x3020100.b22, 0x0
+IADD.u32 r4, r4^, r2^
+MOV.i32 r5, 0x0
+MOV.i32 r2, u3.w0
+MOV.i32 r3, u3.w1
+SHADDX.s64 [r2:r3], [r2^:r3^], [r4^:r5^], shift:0x0
+LOAD.i32.unsigned.slot0 @r4, [r0^:r1^], offset:0
+NOP.wait0
+STORE.i32.slot0 @r4, [r2^:r3^], offset:0
+NOP.end
+

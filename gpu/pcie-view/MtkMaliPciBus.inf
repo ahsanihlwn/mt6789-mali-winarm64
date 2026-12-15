@@ -1,0 +1,47 @@
+; RennsProject Generic ARM Mali PCIe 3.0 x16 Telemetry View Bus Driver
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Provider%
+DriverVer   = 12/14/2026,0.1.0.2
+CatalogFile = MtkMaliPciBus.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Models,NTarm64
+
+[Models.NTarm64]
+%BusDesc% = BusInstall,ROOT\MTKMALIPCIVIEW
+
+[DestinationDirs]
+DriverFiles = 13
+
+[SourceDisksNames]
+1 = %Disk%,,,
+
+[SourceDisksFiles]
+MtkMaliPciBus.sys = 1
+
+[DriverFiles]
+MtkMaliPciBus.sys
+
+[BusInstall.NT]
+CopyFiles = DriverFiles
+
+[BusInstall.NT.Services]
+AddService = MtkMaliPciBus,0x00000002,BusService
+
+[BusService]
+DisplayName   = %BusDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\MtkMaliPciBus.sys
+
+[Strings]
+Provider = "RennsProject"
+BusDesc  = "ARM Mali PCIe Telemetry Bridge (PCIe 3.0 x16)"
+Disk     = "RennsProject PCIe View Driver Disk"
