@@ -215,6 +215,7 @@ struct Resource
    D3DKMT_HANDLE runtime_allocation;
    bool scanout_primary;
    bool gdi_compatible;
+   bool rotated;
    SharedResourceRelease *shared_release;
    struct list_head rtv_list;
    struct list_head dsv_list;
@@ -454,6 +455,7 @@ struct Query
 
    unsigned pipe_type;
    struct pipe_query *handle;
+   struct pipe_fence_handle *fence;
    INT SeqNo;
    UINT GetDataCount;
 

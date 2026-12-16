@@ -2444,8 +2444,14 @@ panvk_shader_upload(struct panvk_device *dev,
    if (!shader->bin_size)
       return VK_SUCCESS;
 
+   fprintf(stderr, "DBG upload enter stage=%d size=%u\n",
+           (int)shader->info.stage, (unsigned)shader->bin_size);
    shader->code_mem = panvk_pool_upload_aligned(
       &dev->mempools.exec, shader->bin_ptr, shader->bin_size, 128);
+   fprintf(stderr, "DBG upload code dev=%llx host=%p ok=%d\n",
+           (unsigned long long)panvk_priv_mem_dev_addr(shader->code_mem),
+           (void *)panvk_priv_mem_host_addr(shader->code_mem),
+           panvk_priv_mem_check_alloc(shader->code_mem));
    if (!panvk_priv_mem_check_alloc(shader->code_mem))
       return panvk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 

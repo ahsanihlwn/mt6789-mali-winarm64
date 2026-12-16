@@ -463,9 +463,11 @@ CreateSharedBgra(Device *device, const D3D10DDIARG_CREATERESOURCE *create,
                             D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT |
                             0x00000100u | /* SHARED_KEYEDMUTEX */
                             0x00000200u | /* GDI_COMPATIBLE */
+                            0x00000400u | /* RESTRICT_SHARED_RESOURCE */
+                            0x00000800u | /* SHARED_NTHANDLE */
                             0x00001000u | /* RESTRICT_SHARED_RESOURCE_DRIVER */
                             0x00020000u;  /* DISPLAYABLE_SURFACE */
-   const bool isShared = (create->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0;
+   const bool isShared = (create->MiscFlags & (D3D10_DDI_RESOURCE_MISC_SHARED | 0x00000800u)) != 0;
    const bool isPresent = (create->BindFlags & D3D10_DDI_BIND_PRESENT) != 0;
    const bool disallowedPrimary = create->pPrimaryDesc &&
                                   !(create->pPrimaryDesc->Flags & DXGI_DDI_PRIMARY_OPTIONAL);
@@ -474,16 +476,19 @@ CreateSharedBgra(Device *device, const D3D10DDIARG_CREATERESOURCE *create,
        (!isShared && !isPresent) ||
        (create->MiscFlags & ~allowedMisc) ||
        (create->Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+        create->Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
         create->Format != DXGI_FORMAT_B8G8R8X8_UNORM &&
-        create->Format != DXGI_FORMAT_R8G8B8A8_UNORM) ||
+        create->Format != DXGI_FORMAT_B8G8R8X8_UNORM_SRGB &&
+        create->Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
+        create->Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ||
        templat->target != PIPE_TEXTURE_2D ||
        templat->nr_samples != 1 || create->SampleDesc.Quality || templat->depth0 != 1 ||
        templat->last_level || templat->array_size != 1 ||
        !MaliWddmDescribeBgra(templat->width0, templat->height0, &desc))
       return DXGI_ERROR_UNSUPPORTED;
 
-   if (create->Format == DXGI_FORMAT_R8G8B8A8_UNORM)
-      desc.Reserved = (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM;
+   if (create->Format != DXGI_FORMAT_B8G8R8A8_UNORM)
+      desc.Reserved = (uint32_t)create->Format;
 
    D3DDDI_ALLOCATIONINFO2 info = {};
    info.pPrivateDriverData = &desc;
@@ -978,13 +983,18 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
       MALI_WDDM_BGRA_ALLOCATION expected;
       MALI_WDDM_BGRA_ALLOCATION check;
       memcpy(&desc, allocation->pPrivateDriverData, sizeof(desc));
-      if (desc.Reserved == 0u || desc.Reserved == (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM) {
+      if (desc.Reserved == 0u ||
+          desc.Reserved == (uint32_t)DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+          desc.Reserved == (uint32_t)DXGI_FORMAT_B8G8R8X8_UNORM ||
+          desc.Reserved == (uint32_t)DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
+          desc.Reserved == (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM ||
+          desc.Reserved == (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
          check = desc;
          check.Reserved = 0u;
          valid = MaliWddmDescribeBgra(desc.Width, desc.Height, &expected) &&
                  memcmp(&check, &expected, sizeof(check)) == 0;
-         if (valid && desc.Reserved == (uint32_t)DXGI_FORMAT_R8G8B8A8_UNORM)
-            format = DXGI_FORMAT_R8G8B8A8_UNORM;
+         if (valid && desc.Reserved != 0u)
+            format = (DXGI_FORMAT)desc.Reserved;
       }
    }
    if (!valid) {
@@ -994,12 +1004,9 @@ OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
 
    struct pipe_resource templat = {};
    templat.target = PIPE_TEXTURE_2D;
-   if (format == DXGI_FORMAT_R8G8B8A8_UNORM)
-      templat.format = PIPE_FORMAT_R8G8B8A8_UNORM;
-   else if (format == DXGI_FORMAT_B8G8R8A8_UNORM)
+   templat.format = FormatTranslate(format, false);
+   if (templat.format == PIPE_FORMAT_NONE)
       templat.format = PIPE_FORMAT_B8G8R8A8_UNORM;
-   else
-      templat.format = PIPE_FORMAT_B8G8R8X8_UNORM;
    templat.width0 = desc.Width;
    templat.height0 = desc.Height;
    templat.depth0 = 1;
@@ -1090,7 +1097,8 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
       assert(!pResource->so_target && !pResource->transfers[0]);
       free(pResource->transfers);
       pResource->transfers = NULL;
-      if (!pResource->resource || p_atomic_read(&pResource->resource->reference.count) <= 1) {
+      if (!pResource->rotated &&
+          (!pResource->resource || p_atomic_read(&pResource->resource->reference.count) <= 1)) {
          pipe_resource_reference(&pResource->resource, NULL);
          if (pResource->shared_runtime_resource) {
             ReleaseSharedAllocation(CastDevice(hDevice), pResource->shared_runtime_resource);

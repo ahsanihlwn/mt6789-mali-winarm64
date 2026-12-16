@@ -127,12 +127,9 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_present_id2 = true,
       .KHR_present_wait = true,
       .KHR_present_wait2 = true,
-      .KHR_swapchain_mutable_format = true,
-      .KHR_swapchain_maintenance1 = true,
-#endif
-#if defined(PANVK_USE_WSI_PLATFORM) || defined(VK_USE_PLATFORM_WIN32_KHR)
       .KHR_swapchain = true,
       .KHR_swapchain_mutable_format = true,
+      .KHR_swapchain_maintenance1 = true,
 #endif
       .KHR_synchronization2 = true,
       .KHR_timeline_semaphore = true,
@@ -297,26 +294,12 @@ has_texture_compression_astc_hdr(const struct panvk_physical_device *physical_de
 static bool
 has_texture_compression_bc(const struct panvk_physical_device *physical_device)
 {
-   if (has_compressed_formats(physical_device,
-         BITFIELD_BIT(MALI_BC1_UNORM) | BITFIELD_BIT(MALI_BC2_UNORM) |
-         BITFIELD_BIT(MALI_BC3_UNORM) | BITFIELD_BIT(MALI_BC4_UNORM) |
-         BITFIELD_BIT(MALI_BC4_SNORM) | BITFIELD_BIT(MALI_BC5_UNORM) |
-         BITFIELD_BIT(MALI_BC5_SNORM) | BITFIELD_BIT(MALI_BC6H_SF16) |
-         BITFIELD_BIT(MALI_BC6H_UF16) | BITFIELD_BIT(MALI_BC7_UNORM)))
-      return true;
-
-   /* Valhall v9 SoCs like MT6789 Mali-G57 MC2 implement hardware BC1/BC2/BC3
-    * (DXT1/DXT3/DXT5) without BC4-BC7. Per-format support queries still check
-    * TEXTURE_FEATURES_0 strictly so BC4-BC7 remain unsupported, while allowing
-    * Vulkan clients (e.g. DXVK D3D9) to enable textureCompressionBC for real
-    * hardware BC1-BC3 textures. */
-   if (PAN_ARCH == 9 && !pan_env_flag("PANVK_STRICT_FULL_BC") &&
-       has_compressed_formats(physical_device,
-         BITFIELD_BIT(MALI_BC1_UNORM) | BITFIELD_BIT(MALI_BC2_UNORM) |
-         BITFIELD_BIT(MALI_BC3_UNORM)))
-      return true;
-
-   return false;
+   return has_compressed_formats(physical_device,
+      BITFIELD_BIT(MALI_BC1_UNORM) | BITFIELD_BIT(MALI_BC2_UNORM) |
+      BITFIELD_BIT(MALI_BC3_UNORM) | BITFIELD_BIT(MALI_BC4_UNORM) |
+      BITFIELD_BIT(MALI_BC4_SNORM) | BITFIELD_BIT(MALI_BC5_UNORM) |
+      BITFIELD_BIT(MALI_BC5_SNORM) | BITFIELD_BIT(MALI_BC6H_SF16) |
+      BITFIELD_BIT(MALI_BC6H_UF16) | BITFIELD_BIT(MALI_BC7_UNORM));
 }
 
 void

@@ -383,6 +383,11 @@ typedef struct _MALI_WDDM_ENGINE_STATE {
     LONG ActiveScaleSeq;
     UINT64 ActiveScaleSourcePa;
     BOOLEAN ActiveScaleFlipOnNextVSync;
+    BOOLEAN ActiveInternalCapture;
+    UINT32 ActiveCaptureSlot;
+    volatile LONG PendingCaptureComplete;
+    UINT32 PendingCaptureSlot;
+    BOOLEAN PendingCaptureOk;
 #endif
     UINT CompletedFence[MTK_WDDM_MAX_ENGINES];
     BOOLEAN JobChainFlag[MTK_WDDM_MAX_ENGINES];
@@ -530,6 +535,10 @@ NTSTATUS MaliDisplayPowerSetBrightness(MALI_DISPLAY_POWER *Power, UCHAR Brightne
 #ifdef MALI_WDDM_MT6789_DVFS
 #include "mali_mt6789_dvfs.h"
 #endif
+#include "MaliControl.h"
+#ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
+#include "MaliCapture.h"
+#endif
 
 typedef struct _MTK_WDDM_DEVICE_EXTENSION {
     PDEVICE_OBJECT PhysicalDeviceObject;
@@ -594,6 +603,10 @@ typedef struct _MTK_WDDM_DEVICE_EXTENSION {
     PDEVICE_OBJECT Pdo;
     PUNICODE_STRING RegistryPath;
     MALI_WDDM_DISP_DIAG_INFO DispDiag;
+    MALI_CONTROL_STATE Control;
+#ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
+    MALI_CAPTURE_STATE Capture;
+#endif
 #ifdef MALI_WDDM_MT6789_DVFS
     MALI_MT6789_DVFS_THERMAL DvfsThermal;
 #endif

@@ -273,6 +273,7 @@ static VOID MaliWddmReleaseDirectSegment(MTK_WDDM_DEVICE_EXTENSION *ctx)
     MaliWddmReleasePagingCopy(ctx);
 #endif
 #ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
+    MaliCaptureShutdown(&ctx->Capture);
     MaliWddmReleaseScanoutScale(ctx);
     MaliWddmReleasePresentCopy(ctx);
 #endif
@@ -1404,6 +1405,15 @@ VOID MaliWddmQueueScaledShadowFlip(MTK_WDDM_DEVICE_EXTENSION *ctx,
 }
 #endif
 
+static __inline UCHAR MaliCaptureRotFromVidPn(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rot)
+{
+    if (rot >= D3DKMDT_VPPR_IDENTITY && rot <= D3DKMDT_VPPR_ROTATE270_OFFSET270) {
+        const UINT32 v = (UINT32)rot - (UINT32)D3DKMDT_VPPR_IDENTITY;
+        return (UCHAR)(((v & 3u) + ((v >> 2) & 3u)) & 3u);
+    }
+    return 0u;
+}
+
 static DXGKDDI_SETVIDPNSOURCEADDRESS MaliWddmSetVidPnSourceAddress;
 static NTSTATUS APIENTRY MaliWddmSetVidPnSourceAddress(
     IN_CONST_HANDLE Adapter, IN_CONST_PDXGKARG_SETVIDPNSOURCEADDRESS Args)
@@ -1463,7 +1473,18 @@ static NTSTATUS APIENTRY MaliWddmSetVidPnSourceAddress(
             } else {
                 const BOOLEAN passiveScale = KeGetCurrentIrql() == PASSIVE_LEVEL;
                 scale->PendingSource = next;
-                scale->PendingScaling = ctx->CommittedDisplay.Scaling;
+                D3DKMDT_VIDPN_PRESENT_PATH_SCALING scalingPref = ctx->CommittedDisplay.Scaling;
+                if (mutCtx) {
+                    MALI_CTRL_TUNING_CONFIG ctrlCfg = {0};
+                    MaliControlGetTuning(&mutCtx->Control, &ctrlCfg);
+                    if (ctrlCfg.ScalingPref == (UINT32)MaliCtrlScalingAspectFit)
+                        scalingPref = D3DKMDT_VPPS_ASPECTRATIOCENTEREDMAX;
+                    else if (ctrlCfg.ScalingPref == (UINT32)MaliCtrlScalingStretch)
+                        scalingPref = D3DKMDT_VPPS_STRETCHED;
+                    else if (ctrlCfg.ScalingPref == (UINT32)MaliCtrlScalingCentered)
+                        scalingPref = D3DKMDT_VPPS_CENTERED;
+                }
+                scale->PendingScaling = scalingPref;
                 scale->PendingFlipOnNextVSync = (Args->Flags.FlipOnNextVSync && !Args->Flags.ModeChange) ? TRUE : FALSE;
                 const LONG reqSeq = InterlockedIncrement(&scale->RequestSeq);
                 if (Args->Flags.ModeChange && passiveScale)
@@ -1487,10 +1508,21 @@ static NTSTATUS APIENTRY MaliWddmSetVidPnSourceAddress(
             }
         }
         if (mutCtx) {
-            if (NT_SUCCESS(status))
+            if (NT_SUCCESS(status)) {
                 InterlockedIncrement((volatile LONG *)&mutCtx->DispDiag.SetAddrOk);
-            else
+                const BOOLEAN rgbSwap = ctx->CommittedDisplay.Rendering.PixelFormat == D3DDDIFMT_A8B8G8R8;
+                if (MaliCaptureNotifyFrameEx(&mutCtx->Capture, next.DisplayAddress,
+                                             next.Width, next.Height, next.Pitch,
+                                             next.MappedBytes, rgbSwap,
+                                             MaliCaptureRotFromVidPn(ctx->CommittedDisplay.Rotation))) {
+                    if (KeGetCurrentIrql() <= DISPATCH_LEVEL)
+                        KeSetEvent(&mutCtx->Engine.WakeWorker, IO_NO_INCREMENT, FALSE);
+                    else
+                        mutCtx->DxgkInterface.DxgkCbQueueDpc(mutCtx->DxgkInterface.DeviceHandle);
+                }
+            } else {
                 InterlockedIncrement((volatile LONG *)&mutCtx->DispDiag.SetAddrFail);
+            }
             mutCtx->DispDiag.LastSetAddrStatus = (UINT32)status;
         }
         return status;
@@ -1583,10 +1615,23 @@ static NTSTATUS APIENTRY MaliWddmSetVidPnSourceAddress(
     }
     InterlockedExchange(&scanout->Busy, 0);
     if (mutCtx) {
-        if (NT_SUCCESS(status))
+        if (NT_SUCCESS(status)) {
             InterlockedIncrement((volatile LONG *)&mutCtx->DispDiag.SetAddrOk);
-        else
+#ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
+            const BOOLEAN rgbSwap = ctx->CommittedDisplay.Rendering.PixelFormat == D3DDDIFMT_A8B8G8R8;
+            if (MaliCaptureNotifyFrameEx(&mutCtx->Capture, next.DisplayAddress,
+                                         next.Width, next.Height, next.Pitch,
+                                         next.MappedBytes, rgbSwap,
+                                         MaliCaptureRotFromVidPn(ctx->CommittedDisplay.Rotation))) {
+                if (KeGetCurrentIrql() <= DISPATCH_LEVEL)
+                    KeSetEvent(&mutCtx->Engine.WakeWorker, IO_NO_INCREMENT, FALSE);
+                else
+                    mutCtx->DxgkInterface.DxgkCbQueueDpc(mutCtx->DxgkInterface.DeviceHandle);
+            }
+#endif
+        } else {
             InterlockedIncrement((volatile LONG *)&mutCtx->DispDiag.SetAddrFail);
+        }
         mutCtx->DispDiag.LastSetAddrStatus = (UINT32)status;
         /* Preserve raw Args->PrimaryAddress.QuadPart captured on entry in LastSetAddrPhys. */
     }
@@ -2124,6 +2169,34 @@ MaliWddmEscape(IN_CONST_HANDLE adapter, IN_CONST_PDXGKARG_ESCAPE args)
     if (!ctx || !args || !args->pPrivateDriverData || args->Flags.Value) {
         return STATUS_NOT_SUPPORTED;
     }
+    {
+        const NTSTATUS ctrlStatus = MaliControlHandleEscape(
+            &ctx->Control, args->pPrivateDriverData, args->PrivateDriverDataSize);
+        if (ctrlStatus != STATUS_NOT_SUPPORTED)
+            return ctrlStatus;
+    }
+#ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
+    {
+        const NTSTATUS capStatus = MaliCaptureHandleEscape(
+            &ctx->Capture, args->pPrivateDriverData, args->PrivateDriverDataSize);
+        if (capStatus != STATUS_NOT_SUPPORTED) {
+            if (NT_SUCCESS(capStatus) &&
+                args->PrivateDriverDataSize == sizeof(MALI_CAPTURE_START_ESCAPE) &&
+                *(const UINT32 *)args->pPrivateDriverData == MALI_CAPTURE_MAGIC_START &&
+                ctx->Scanout && ctx->Scanout->Present.Current.DisplayAddress != 0) {
+                const MTK_DISP_PRIMARY cur = ctx->Scanout->Present.Current;
+                const BOOLEAN rgbSwap = ctx->CommittedDisplay.Rendering.PixelFormat == D3DDDIFMT_A8B8G8R8;
+                if (MaliCaptureNotifyFrameEx(&ctx->Capture, cur.DisplayAddress,
+                                             cur.Width, cur.Height, cur.Pitch,
+                                             cur.MappedBytes, rgbSwap,
+                                             MaliCaptureRotFromVidPn(ctx->CommittedDisplay.Rotation))) {
+                    KeSetEvent(&ctx->Engine.WakeWorker, IO_NO_INCREMENT, FALSE);
+                }
+            }
+            return capStatus;
+        }
+    }
+#endif
 #if defined(MALI_WDDM_COLD_DISPLAY_PROBE) && defined(MALI_WDDM_STARTUP_TRACE_ETW_ONLY)
     if (args->PrivateDriverDataSize == sizeof(MALI_WDDM_CLOCK_DIAG_INFO))
         return MaliWddmSnapshotClockDiag(args->pPrivateDriverData);
@@ -2833,8 +2906,17 @@ NTSTATUS APIENTRY MtkWddmDxgkStartDevice(
         status = MaliWddmAllocatePagingCopy(ctx);
 #endif
 #ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
-    if (NT_SUCCESS(status))
+    if (NT_SUCCESS(status)) {
         (VOID)MaliWddmAllocatePresentCopy(ctx); /* Non-fatal: portrait still runs if unavailable. */
+        const BOOLEAN capReady = NT_SUCCESS(MaliCaptureInitialize(&ctx->Capture, ctx->DirectSegmentDma));
+#ifdef MALI_CAPTURE_NV12_INC
+        MaliControlInitialize(&ctx->Control, capReady, capReady);
+#else
+        MaliControlInitialize(&ctx->Control, capReady, FALSE);
+#endif
+    }
+#else
+    MaliControlInitialize(&ctx->Control, FALSE, FALSE);
 #endif
     if (NT_SUCCESS(status)) {
 #endif

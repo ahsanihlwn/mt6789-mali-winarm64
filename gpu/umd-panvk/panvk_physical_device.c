@@ -1421,11 +1421,13 @@ panvk_physical_device_init_kbase(struct panvk_physical_device *device,
    case 7:
    case 9:  /* PATCH: v9/Valhall (Mali-G57 MC2) ditambahkan ke grup ini */
    case 14:
-#if defined(VK_USE_PLATFORM_ANDROID_KHR) || defined(VK_USE_PLATFORM_WIN32_KHR)
-      /* Android HAL and Windows ICD builds target Mali-G57 MC2 (Valhall v9)
-       * directly via the system Vulkan loader, where per-process env vars are
-       * not set. Installing this ICD is the opt-in; PANVK_V9_REQUIRE_OPTIN=1
-       * restores the opt-in gate if needed. */
+#if defined(VK_USE_PLATFORM_ANDROID_KHR)
+      /* Android HAL builds (Winlator/adrenotools): the launcher queries the
+       * driver from its own process, where container env vars do not exist,
+       * so the env gate would hide the GPU (0 devices, 0 extensions, and a
+       * launcher crash on the "Unknown" version). Installing this build is
+       * the opt-in. PANVK_V9_REQUIRE_OPTIN=1 restores the gate (control).
+       */
       if (arch == 9 && !pan_env_flag("PANVK_V9_REQUIRE_OPTIN"))
          break;
 #endif

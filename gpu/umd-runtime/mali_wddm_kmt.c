@@ -65,6 +65,7 @@ struct _MALI_WDDM_KMT_DEVICE {
     D3DKMT_HANDLE Contexts[2];
     MALI_RENDER_FENCE RenderFences[2];
     UINT64 SubmittedFence[2];
+    UINT64 KbaseActiveFence0;
     MALI_WDDM_RENDER_PAIR_ENTRY BatchPairs[MALI_WDDM_RENDER_PAIR_BATCH_MAX];
     UINT32 BatchCount;
     D3DKMT_CREATEPAGINGQUEUE Paging;
@@ -676,12 +677,13 @@ static BOOL OpenBgra(MALI_WDDM_KMT_DEVICE *device, MALI_KMT_BUFFER *buffer, HAND
     D3DKMT_OPENRESOURCEFROMNTHANDLE open = {0};
     D3DDDI_OPENALLOCATIONINFO2 info = {0};
     MALI_WDDM_BGRA_ALLOCATION actual = {0};
+    BYTE runtimeData[4096];
 
     query.hDevice = device->Device;
     query.hNtHandle = shared;
     if (!KmtSucceeded("query shared BGRA", D3DKMTQueryResourceInfoFromNtHandle(&query)) ||
         query.NumAllocations != 1 || query.TotalPrivateDriverDataSize != sizeof(actual) ||
-        query.PrivateRuntimeDataSize || query.ResourcePrivateDriverDataSize)
+        query.PrivateRuntimeDataSize > sizeof(runtimeData) || query.ResourcePrivateDriverDataSize)
         return FALSE;
 
     open.hDevice = device->Device;
@@ -690,11 +692,18 @@ static BOOL OpenBgra(MALI_WDDM_KMT_DEVICE *device, MALI_KMT_BUFFER *buffer, HAND
     open.pOpenAllocationInfo2 = &info;
     open.pTotalPrivateDriverDataBuffer = &actual;
     open.TotalPrivateDriverDataBufferSize = sizeof(actual);
+    if (query.PrivateRuntimeDataSize) {
+        open.pPrivateRuntimeData = runtimeData;
+        open.PrivateRuntimeDataSize = query.PrivateRuntimeDataSize;
+    }
     if (!KmtSucceeded("open shared BGRA", D3DKMTOpenResourceFromNtHandle(&open)))
         return FALSE;
     buffer->Resource = open.hResource;
     buffer->Allocation = info.hAllocation;
     buffer->Bytes = expected->Base.AllocationSize;
+    /* d3d10umd tags RGBA8_UNORM shared textures with Reserved = DXGI_FORMAT_R8G8B8A8_UNORM (28). */
+    if (actual.Reserved == 28u)
+        actual.Reserved = 0u;
     if (!buffer->Resource || !buffer->Allocation || memcmp(&actual, expected, sizeof(actual))) {
         fprintf(stderr, "Mali WDDM shared BGRA metadata mismatch\n");
         return FALSE;
@@ -997,6 +1006,8 @@ static MALI_WDDM_WAIT_RESULT WaitForBufferIdleLocked(MALI_WDDM_KMT_DEVICE *devic
             return MALI_WDDM_WAIT_OK;
 
         UINT64 pending[2] = { buffer->PendingFence[0], buffer->PendingFence[1] };
+        if (device->KbaseActiveFence0 > pending[0])
+            pending[0] = device->KbaseActiveFence0;
         /* Unowned 4 KiB descriptor/shader slabs (ctx->descs, ctx->shaders) may be
          * referenced by in-flight or queued-batch jobs without appearing in allocations[]. */
         if (buffer->Executable || buffer->Bytes <= GPU_PAGE_SIZE) {
@@ -1080,6 +1091,8 @@ BOOL MaliWddmKmtFree(MALI_WDDM_KMT_DEVICE *device, UINT32 handle)
     UpdatePendingSyncList(device, ready);
 
     UINT64 activeNode0 = device->SubmittedFence[0];
+    if (device->KbaseActiveFence0 > activeNode0)
+        activeNode0 = device->KbaseActiveFence0;
     if (device->BatchCount && (ready->Executable || ready->Bytes <= GPU_PAGE_SIZE))
         activeNode0 = device->RenderFences[0].NextValue + 1u;
     UINT64 snap[2] = {
@@ -1232,6 +1245,8 @@ MALI_WDDM_WAIT_RESULT MaliWddmKmtWaitBo(MALI_WDDM_KMT_DEVICE *device, UINT32 han
             } else {
                 UINT64 f0 = buffer->PendingFence[0];
                 UINT64 f1 = buffer->PendingFence[1];
+                if (device->KbaseActiveFence0 > f0)
+                    f0 = device->KbaseActiveFence0;
                 if (buffer->Executable) {
                     const UINT64 activeNode0 = device->BatchCount
                         ? (device->RenderFences[0].NextValue + 1u)
@@ -1597,17 +1612,22 @@ static BOOL SubmitRenderEx(MALI_WDDM_KMT_DEVICE *device, UINT node, UINT64 job, 
 
     /* Fast path for async WC aperture submissions: accumulate up to 16 render
      * passes into a single KMD ISR-chained batch packet (cutting ~90% of
-     * D3DKMTSubmitCommand/VidSch/DPC overhead), with an adaptive 2-pair kickoff
-     * when the GPU is currently idle to preserve zero startup latency. */
-    if (useAsync && device->WcNoKmtSync && !device->CheckStatus && allocations) {
+     * D3DKMTSubmitCommand/VidSch/DPC overhead). D3D10/11 (allocations!=NULL)
+     * uses adaptive 2-pair idle kickoff; PanVK kbase (allocations==NULL) tracks
+     * O(1) KbaseActiveFence0 and flushes at 16 pairs or end of JOB_SUBMIT. */
+    if (useAsync && device->WcNoKmtSync && !device->CheckStatus) {
         if (timed)
             QueryPerformanceCounter(&uploaded);
         if (device->SupportsBatchPair) {
             const UINT64 fenceTag = device->RenderFences[0].NextValue + 1u;
-            for (UINT i = 0; i < count; ++i) {
-                MALI_KMT_BUFFER *b = FindBuffer(device, allocations[i]);
-                if (b && fenceTag > b->PendingFence[0])
-                    b->PendingFence[0] = fenceTag;
+            if (allocations) {
+                for (UINT i = 0; i < count; ++i) {
+                    MALI_KMT_BUFFER *b = FindBuffer(device, allocations[i]);
+                    if (b && fenceTag > b->PendingFence[0])
+                        b->PendingFence[0] = fenceTag;
+                }
+            } else if (fenceTag > device->KbaseActiveFence0) {
+                device->KbaseActiveFence0 = fenceTag;
             }
             if (outFence) {
                 outFence[0] = fenceTag;
@@ -1622,7 +1642,7 @@ static BOOL SubmitRenderEx(MALI_WDDM_KMT_DEVICE *device, UINT node, UINT64 job, 
                 slot->FragmentAddress = job;
             }
             passed = TRUE;
-            const BOOL gpuIdle = IsNodeFenceSignaled(device, 0, device->SubmittedFence[0]);
+            const BOOL gpuIdle = allocations && IsNodeFenceSignaled(device, 0, device->SubmittedFence[0]);
             if (device->BatchCount >= MALI_WDDM_RENDER_PAIR_BATCH_MAX ||
                 (gpuIdle && device->BatchCount >= 2u)) {
                 if (FlushBatchNode0Locked(device, FALSE, 0, 0)) {
@@ -1656,10 +1676,14 @@ static BOOL SubmitRenderEx(MALI_WDDM_KMT_DEVICE *device, UINT node, UINT64 job, 
             UINT64 fenceValue = 0;
             if (QueueRenderFence(device, 0, &fenceValue)) {
                 device->SubmittedFence[0] = fenceValue;
-                for (UINT i = 0; i < count; ++i) {
-                    MALI_KMT_BUFFER *b = FindBuffer(device, allocations[i]);
-                    if (b && fenceValue > b->PendingFence[0])
-                        b->PendingFence[0] = fenceValue;
+                if (allocations) {
+                    for (UINT i = 0; i < count; ++i) {
+                        MALI_KMT_BUFFER *b = FindBuffer(device, allocations[i]);
+                        if (b && fenceValue > b->PendingFence[0])
+                            b->PendingFence[0] = fenceValue;
+                    }
+                } else if (fenceValue > device->KbaseActiveFence0) {
+                    device->KbaseActiveFence0 = fenceValue;
                 }
                 if (outFence) {
                     outFence[0] = fenceValue;

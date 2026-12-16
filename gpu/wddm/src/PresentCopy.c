@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: MIT
  */
 #include <ntifs.h>
+#define MALI_CONTROL_IMPLEMENTATION
+#ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
+#define MALI_CAPTURE_IMPLEMENTATION
+#endif
 #include "mtk_wddm.h"
 #include "mali_job_root.h"
 

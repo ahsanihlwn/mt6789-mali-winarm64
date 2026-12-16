@@ -47,6 +47,7 @@ extern "C" uint32_t __cdecl mali_drm_bridge_wddm_sync(uint32_t external_sync_han
 extern "C" void __cdecl mali_drm_close_wddm_sync(uint32_t sync_handle);
 extern "C" int __cdecl mali_drm_signal_wddm_sync_node0(uint32_t sync_handle, uint64_t value);
 extern "C" void __cdecl mali_drm_flush_wddm_batch(void);
+extern "C" void __cdecl mali_drm_drain_wddm(void);
 
 static HRESULT
 FlushForDxgi(struct pipe_context *pipe)
@@ -54,10 +55,16 @@ FlushForDxgi(struct pipe_context *pipe)
    struct pipe_screen *screen = pipe->screen;
    struct pipe_fence_handle *fence = NULL;
    pipe->flush(pipe, &fence, 0);
-   if (!fence)
-      return DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+   mali_drm_flush_wddm_batch();
+   if (!fence) {
+      /* An empty command stream (e.g. minimize/maximize/resize with no new
+       * draws) produces a NULL fence. Never return DRIVER_INTERNAL_ERROR here
+       * or DXGI/XAML permanently tears down the SwapChain. */
+      mali_drm_drain_wddm();
+      return S_OK;
+   }
 
-   const bool complete = screen->fence_finish(screen, pipe, fence, 500000000ull);
+   const bool complete = screen->fence_finish(screen, pipe, fence, 3000000000ull);
    screen->fence_reference(screen, &fence, NULL);
    return complete ? S_OK : DXGI_ERROR_WAS_STILL_DRAWING;
 }
@@ -258,7 +265,9 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
       }
    }
 
-   if (pSrcResource && !pDstResource && pPresentData->Flags.Blt && !pPresentData->Flags.Flip &&
+   if (pSrcResource && !pDstResource &&
+       ((pPresentData->Flags.Blt && !pPresentData->Flags.Flip) ||
+        (pPresentData->Flags.Flip && !pPresentData->Flags.Blt)) &&
        pSrcResource->runtime_allocation && !pSrcResource->scanout_primary &&
        pSrcResource->resource && !pPresentData->SrcSubResourceIndex) {
       auto *callbacks = device->pDXGIBaseCallbacks;
@@ -528,6 +537,7 @@ _RotateResourceIdentities( DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *RotateResour
    bool stage_dirty[MESA_SHADER_STAGES] = {};
    for (UINT i = 0; i < count; ++i) {
       Resource *r = CastResource(RotateResourceIdentities->pResources[i]);
+      r->rotated = true;
       if (r->rtv_list.next) {
          list_for_each_entry(RenderTargetView, rtv, &r->rtv_list, link) {
             pipe_resource_reference(&rtv->surface.texture, r->resource);

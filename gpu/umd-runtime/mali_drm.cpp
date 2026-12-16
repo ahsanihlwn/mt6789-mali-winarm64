@@ -2854,10 +2854,9 @@ kbase_async_submit_enabled(void)
     static int mode = -1;
     if (mode < 0) {
         char cs[8] = {0};
-        /* Default to synchronous WDDM fence retirement (with dirty-range sync and
-         * hardware ISR-chained Atomic Render Pairs): empirically 10/10 + 16,000+
-         * GTA SA jobs with zero hangs/faults. Opt-in experimental async via MALI_KBASE_ASYNC=1. */
-        mode = (GetEnvironmentVariableA("MALI_KBASE_ASYNC", cs, sizeof(cs)) == 1 && cs[0] == '1') ? 1 : 0;
+        /* Async WDDM fence retirement + 16-pair ISR batching enabled by default
+         * (C11 mutex ABI fixed in libmesa_util_c11.a). Opt-out via MALI_KBASE_ASYNC=0. */
+        mode = (GetEnvironmentVariableA("MALI_KBASE_ASYNC", cs, sizeof(cs)) == 1 && cs[0] == '0') ? 0 : 1;
     }
     return mode != 0;
 }
@@ -2905,6 +2904,8 @@ kbase_job_submit(struct MaliDevice *dev, const struct kbase_ioctl_job_submit *re
 
         if ((core_req & MALI_BASE_JD_REQ_SOFT_JOB) ||
             (base_req == MALI_BASE_JD_REQ_DEP && jc == 0)) {
+            if (asyncMode && dev->wddm)
+                MaliWddmKmtFlushBatchNode0(dev->wddm);
             if (base_req == MALI_BASE_JD_SOFT_FENCE_TRIGGER && jc) {
                 struct KbaseBaseFence *f =
                     (struct KbaseBaseFence *)(uintptr_t)jc;
@@ -3048,6 +3049,9 @@ kbase_job_submit(struct MaliDevice *dev, const struct kbase_ioctl_job_submit *re
             }
         }
     }
+
+    if (asyncMode && dev->wddm)
+        MaliWddmKmtFlushBatchNode0(dev->wddm);
 
     return 0;
 }

@@ -41,6 +41,7 @@ typedef struct _MALI_MT6789_DVFS {
     MALI_MT6789_HOP Uncertain;
     bool RequestIssued;
     bool ReplyVerified;
+    volatile LONG LastRailUv;
 } MALI_MT6789_DVFS;
 
 struct _MTK_WDDM_DEVICE_EXTENSION;
@@ -54,5 +55,6 @@ BOOLEAN MaliWddmClockSlotsIdle(struct _MTK_WDDM_DEVICE_EXTENSION *adapter);
 NTSTATUS MaliMt6789DvfsQuery(struct _MTK_WDDM_DEVICE_EXTENSION *adapter, MALI_WDDM_DVFS_DIAG_INFO *info);
 UINT32 MaliMt6789DvfsGetLiveHz(const struct _MTK_WDDM_DEVICE_EXTENSION *adapter);
 ULONG MaliMt6789DvfsGetLiveTempDeciC(const struct _MTK_WDDM_DEVICE_EXTENSION *adapter);
+ULONG MaliMt6789DvfsGetLiveRailMv(const struct _MTK_WDDM_DEVICE_EXTENSION *adapter);
 
 #endif

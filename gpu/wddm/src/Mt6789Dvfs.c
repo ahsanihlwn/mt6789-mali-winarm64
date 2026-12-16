@@ -17,9 +17,11 @@
 #define MFG_FHCTL_MODE_MASK 7u
 #define MFG_FHCTL_DFS_MODE 5u
 #define QUALIFIED_RAIL_UV 850000u
+#define MAX_TABLE_RAIL_UV 900000u
 #define QUALIFIED_LOW_HZ 390000000u
 #define QUALIFIED_HIGH_HZ 519000000u
 #define POSTDIV_CAP_HZ 990000000u
+#define POSTDIV_TABLE_CAP_HZ 1100000000u
 #define POSTDIV_SETTLE_US 20u
 
 enum { Tx, Rx, Send, Set, Clear, Receive };
@@ -61,7 +63,9 @@ static ULONG ReadMfgRate(MTK_WDDM_DEVICE_EXTENSION *adapter)
 }
 
 /* Open for each query so a provider restart can replace the named object. */
-static NTSTATUS ReadRails(MALI_MT6789_DVFS *dvfs, RENNSPROJECT_MT6789_GPU_RAILS_QUERY *rails)
+static NTSTATUS InvokeRails(MALI_MT6789_DVFS *dvfs,
+                            RENNSPROJECT_MT6789_GPU_RAILS_QUERY *rails,
+                            RENNSPROJECT_MT6789_GPU_RAILS_SET *setReq)
 {
     if (MaliLoadPowerBlocked((UINT32)ReadAcquire(&dvfs->PowerMode)) || KeReadStateEvent(&dvfs->StopEvent))
         return STATUS_CANCELLED;
@@ -75,17 +79,57 @@ static NTSTATUS ReadRails(MALI_MT6789_DVFS *dvfs, RENNSPROJECT_MT6789_GPU_RAILS_
     if (!NT_SUCCESS(status))
         return status;
     *rails = (RENNSPROJECT_MT6789_GPU_RAILS_QUERY){.Size = sizeof(*rails), .Status = STATUS_DEVICE_NOT_READY};
-    ExNotifyCallback(callback, rails, NULL);
+    ExNotifyCallback(callback, rails, setReq);
     ObDereferenceObject(callback);
     if (MaliLoadPowerBlocked((UINT32)ReadAcquire(&dvfs->PowerMode)) || KeReadStateEvent(&dvfs->StopEvent))
         return STATUS_CANCELLED;
+    if (setReq && setReq->Status != STATUS_SUCCESS)
+        return setReq->Status;
     if (rails->Status != STATUS_SUCCESS)
         return rails->Status;
     if (rails->Size != sizeof(*rails) || !rails->SampleQpc)
         return STATUS_DEVICE_DATA_ERROR;
-    if (rails->VgpuSetUv != QUALIFIED_RAIL_UV || rails->VsramActiveUv != QUALIFIED_RAIL_UV)
+    if (rails->VgpuSetUv < QUALIFIED_RAIL_UV || rails->VgpuSetUv > MAX_TABLE_RAIL_UV ||
+        rails->VsramActiveUv != rails->VgpuSetUv ||
+        ((rails->VgpuSetUv - 500000u) % RENNSPROJECT_MT6789_GPU_RAIL_STEP_UV) != 0u)
         return STATUS_DEVICE_NOT_READY;
+    InterlockedExchange(&dvfs->LastRailUv, (LONG)rails->VgpuSetUv);
     return STATUS_SUCCESS;
+}
+
+static const MTK_GPU_OPP *FindOppByRate(ULONG rate)
+{
+    if (!rate)
+        return NULL;
+    for (UINT i = 0; i < ARRAYSIZE(MtkNominalGpuOpps); ++i) {
+        const MTK_GPU_OPP *opp = &MtkNominalGpuOpps[i];
+        if (opp->Hz <= POSTDIV_TABLE_CAP_HZ &&
+            MtkMfgRateForOpp(opp, MAX_TABLE_RAIL_UV, MAX_TABLE_RAIL_UV) == rate) {
+            return opp;
+        }
+    }
+    return NULL;
+}
+
+static ULONG RequiredRailUvForOpp(const MTK_GPU_OPP *opp)
+{
+    if (!opp)
+        return QUALIFIED_RAIL_UV;
+    ULONG uv = opp->VgpuUv >= opp->VsramUv ? opp->VgpuUv : opp->VsramUv;
+    if (uv < QUALIFIED_RAIL_UV)
+        uv = QUALIFIED_RAIL_UV;
+    if (uv > MAX_TABLE_RAIL_UV)
+        uv = MAX_TABLE_RAIL_UV;
+    return uv;
+}
+
+static bool IsStockTableOcEnabled(MTK_WDDM_DEVICE_EXTENSION *adapter)
+{
+    MALI_CTRL_TUNING_CONFIG cfg = {0};
+    MaliControlGetTuning(&adapter->Control, &cfg);
+    return (cfg.Profile == (UINT32)MaliCtrlProfileCustom) &&
+           ((cfg.Flags & MALI_CTRL_FLAG_OC_ENABLE) != 0u) &&
+           (cfg.MaxClockHz > POSTDIV_CAP_HZ);
 }
 
 static UINT64 BoostDeadline(MTK_WDDM_DEVICE_EXTENSION *adapter, UINT32 powerMode, UINT64 now)
@@ -206,56 +250,122 @@ static bool CanPrepare(MALI_MT6789_DVFS *dvfs, bool discardPrepared)
     return available;
 }
 
-static ULONG TargetRate(const MALI_MT6789_DVFS *dvfs, ULONG current, MALI_LOAD_DECISION decision)
+static ULONG SnapQualifiedOppRate(uint32_t clampedHz, bool allowTable)
+{
+    const uint32_t capHz = allowTable ? POSTDIV_TABLE_CAP_HZ : POSTDIV_CAP_HZ;
+    const uint32_t capUv = allowTable ? MAX_TABLE_RAIL_UV : QUALIFIED_RAIL_UV;
+    uint32_t bestHz = 0;
+    ULONG bestRate = 0;
+    for (UINT i = 0; i < ARRAYSIZE(MtkNominalGpuOpps); ++i) {
+        const MTK_GPU_OPP *opp = &MtkNominalGpuOpps[i];
+        if (opp->Hz <= capHz && opp->Hz <= clampedHz && opp->Hz > bestHz) {
+            const ULONG rate = MtkMfgRateForOpp(opp, capUv, capUv);
+            if (rate) {
+                bestHz = opp->Hz;
+                bestRate = rate;
+            }
+        }
+    }
+    if (bestRate)
+        return bestRate;
+    return MtkNominalMfgRate(QUALIFIED_LOW_HZ, QUALIFIED_RAIL_UV, QUALIFIED_RAIL_UV);
+}
+
+/* Return the next single stock OPP strictly above currentHz (<= capHz). */
+static uint32_t NextSingleOppAbove(uint32_t currentHz, uint32_t capHz)
+{
+    uint32_t bestHz = capHz;
+    bool found = false;
+    for (UINT i = 0; i < ARRAYSIZE(MtkNominalGpuOpps); ++i) {
+        const MTK_GPU_OPP *opp = &MtkNominalGpuOpps[i];
+        if (opp->Hz > currentHz && opp->Hz <= capHz) {
+            if (!found || opp->Hz < bestHz) {
+                bestHz = opp->Hz;
+                found = true;
+            }
+        }
+    }
+    return found ? bestHz : currentHz;
+}
+
+static ULONG TargetRate(MTK_WDDM_DEVICE_EXTENSION *adapter, const MALI_MT6789_DVFS *dvfs,
+                        ULONG current, MALI_LOAD_DECISION decision)
 {
     /* Fast 3-tier stock 850 mV ramp (390 -> 790 -> 990 MHz): jumps straight to
-     * 790 MHz on first busy frame and 990 MHz on second frame, avoiding 300ms
-     * ramp stalls during Start Menu / desktop UI animations. */
+     * 790 MHz on first busy frame and 990 MHz on second frame. Above 990 MHz
+     * (opt-in stock MT6789 table only), always climbs strictly 1 OPP per tick. */
     static const uint32_t WideTiersHz[] = { 990000000u, 790000000u, 390000000u };
+    const ULONG liveTempDeciC = (ULONG)InterlockedCompareExchange(&adapter->DvfsThermal.LastTempDeciC, 0, 0);
     const bool wide = dvfs->PostdividerWrite != NULL;
     if (!wide) {
         const ULONG low = MtkNominalMfgRate(QUALIFIED_LOW_HZ, QUALIFIED_RAIL_UV, QUALIFIED_RAIL_UV);
         const ULONG high = MtkNominalMfgRate(QUALIFIED_HIGH_HZ, QUALIFIED_RAIL_UV, QUALIFIED_RAIL_UV);
         if (current != low && current != high)
             return 0;
-        return MaliLoadIsDownshift(decision) ? low : high;
+        const uint32_t reqHz = MaliLoadIsDownshift(decision) ? QUALIFIED_LOW_HZ : QUALIFIED_HIGH_HZ;
+        const uint32_t clampedHz = MaliControlClampClockHz(&adapter->Control, reqHz, liveTempDeciC);
+        return (clampedHz >= QUALIFIED_HIGH_HZ) ? high : low;
     }
 
     const ULONG low = MtkNominalMfgRate(QUALIFIED_LOW_HZ, QUALIFIED_RAIL_UV, QUALIFIED_RAIL_UV);
-    const ULONG highest = MtkNominalMfgRate(WideTiersHz[0], QUALIFIED_RAIL_UV, QUALIFIED_RAIL_UV);
-    if (!low || !highest)
+    const ULONG highestSafe = MtkNominalMfgRate(WideTiersHz[0], QUALIFIED_RAIL_UV, QUALIFIED_RAIL_UV);
+    if (!low || !highestSafe)
         return 0;
 
-    /* Verify current is a valid qualified 850 mV stock OPP rate. */
-    uint32_t currentHz = 0;
-    for (UINT i = 0; i < ARRAYSIZE(MtkNominalGpuOpps); ++i) {
-        const MTK_GPU_OPP *opp = &MtkNominalGpuOpps[i];
-        if (opp->Hz <= POSTDIV_CAP_HZ &&
-            MtkMfgRateForOpp(opp, QUALIFIED_RAIL_UV, QUALIFIED_RAIL_UV) == current) {
-            currentHz = opp->Hz;
-            break;
+    /* Recognize ANY valid stock MT6789 OPP (390..1100 MHz) so downshifts from >990 MHz always work. */
+    const MTK_GPU_OPP *curOpp = FindOppByRate(current);
+    if (!curOpp)
+        return 0;
+    const uint32_t currentHz = curOpp->Hz;
+    const bool ocEnabled = IsStockTableOcEnabled(adapter);
+    const uint32_t capHz = ocEnabled ? POSTDIV_TABLE_CAP_HZ : POSTDIV_CAP_HZ;
+
+    uint32_t targetHz = currentHz;
+    if (MaliLoadIsDownshift(decision)) {
+        targetHz = (currentHz > POSTDIV_CAP_HZ) ? POSTDIV_CAP_HZ : QUALIFIED_LOW_HZ;
+    } else if (decision == MaliLoadRaiseQueue) {
+        if (currentHz < POSTDIV_CAP_HZ) {
+            targetHz = POSTDIV_CAP_HZ;
+        } else if (ocEnabled) {
+            targetHz = NextSingleOppAbove(currentHz, capHz);
+        } else {
+            targetHz = POSTDIV_CAP_HZ;
+        }
+    } else if (decision != MaliLoadHold) {
+        if (currentHz < POSTDIV_CAP_HZ) {
+            targetHz = POSTDIV_CAP_HZ;
+            for (UINT i = ARRAYSIZE(WideTiersHz); i > 0; --i) {
+                if (WideTiersHz[i - 1] > currentHz) {
+                    targetHz = WideTiersHz[i - 1];
+                    break;
+                }
+            }
+        } else if (ocEnabled) {
+            targetHz = NextSingleOppAbove(currentHz, capHz);
+        } else {
+            targetHz = POSTDIV_CAP_HZ;
         }
     }
-    if (!currentHz)
-        return 0;
-    if (MaliLoadIsDownshift(decision))
-        return low;
-    if (decision == MaliLoadRaiseQueue)
-        return highest;
 
-    /* Step briskly through the stock 850 mV tiers (390->790->990 MHz). */
-    for (UINT i = ARRAYSIZE(WideTiersHz); i > 0; --i) {
-        if (WideTiersHz[i - 1] > currentHz)
-            return MtkNominalMfgRate(WideTiersHz[i - 1], QUALIFIED_RAIL_UV, QUALIFIED_RAIL_UV);
+    uint32_t clampedHz = MaliControlClampClockHz(&adapter->Control, targetHz, liveTempDeciC);
+
+    /* Never leap more than 1 stock OPP upward above 990 MHz in a single hop,
+     * even when custom MinClockHz > 990 MHz is set: climb smoothly 1 OPP/tick. */
+    if (clampedHz > POSTDIV_CAP_HZ && clampedHz > currentHz) {
+        const uint32_t stepCap = (currentHz < POSTDIV_CAP_HZ)
+            ? POSTDIV_CAP_HZ : NextSingleOppAbove(currentHz, capHz);
+        if (clampedHz > stepCap)
+            clampedHz = stepCap;
     }
-    return highest;
+
+    return SnapQualifiedOppRate(clampedHz, ocEnabled);
 }
 
 static bool PrepareHop(MTK_WDDM_DEVICE_EXTENSION *adapter, const MALI_LOAD_REQUEST *load)
 {
     MALI_MT6789_DVFS *dvfs = &adapter->Dvfs;
     const ULONG rate = ReadMfgRate(adapter);
-    const ULONG target = TargetRate(dvfs, rate, load->Decision);
+    const ULONG target = TargetRate(adapter, dvfs, rate, load->Decision);
     MALI_MT6789_HOP hop = {0};
     NTSTATUS status = STATUS_DEVICE_NOT_READY;
     bool faulted = false;
@@ -263,8 +373,29 @@ static bool PrepareHop(MTK_WDDM_DEVICE_EXTENSION *adapter, const MALI_LOAD_REQUE
     if (target && rate == target) {
         status = STATUS_SUCCESS;
     } else if (target) {
+        const MTK_GPU_OPP *curOpp = FindOppByRate(rate);
+        const MTK_GPU_OPP *tgtOpp = FindOppByRate(target);
+        const ULONG curReqUv = RequiredRailUvForOpp(curOpp);
+        const ULONG tgtReqUv = RequiredRailUvForOpp(tgtOpp);
+        /* IRONCLAD RULE: voltage must ALWAYS cover max(current, target) BEFORE
+         * any frequency hop. Voltage is NEVER lowered before frequency drops. */
+        const ULONG neededUv = (curReqUv >= tgtReqUv) ? curReqUv : tgtReqUv;
+
         RENNSPROJECT_MT6789_GPU_RAILS_QUERY rails;
-        const NTSTATUS railStatus = ReadRails(dvfs, &rails);
+        NTSTATUS railStatus = InvokeRails(dvfs, &rails, NULL);
+        if (railStatus == STATUS_SUCCESS && rails.VgpuSetUv < neededUv) {
+            RENNSPROJECT_MT6789_GPU_RAILS_SET setReq = {
+                .Magic = RENNSPROJECT_MT6789_GPU_RAILS_SET_MAGIC,
+                .Size = sizeof(setReq),
+                .TargetUv = neededUv,
+                .Status = STATUS_DEVICE_NOT_READY
+            };
+            railStatus = InvokeRails(dvfs, &rails, &setReq);
+        }
+        if (railStatus == STATUS_SUCCESS &&
+            (rails.VgpuSetUv < neededUv || rails.VsramActiveUv < neededUv)) {
+            railStatus = STATUS_DEVICE_NOT_READY;
+        }
         if (railStatus == STATUS_SUCCESS) {
             /* The battery callback runs before taking SubmitMutex. The FHCTL
              * exchange uses the same mutex as commit and hardware teardown. */
@@ -286,7 +417,7 @@ static bool PrepareHop(MTK_WDDM_DEVICE_EXTENSION *adapter, const MALI_LOAD_REQUE
                     if (NT_SUCCESS(status)) {
                         hop = (MALI_MT6789_HOP){*load, rate, target, tag ^ 1u};
                         hop.Load.ValidUntilQpc = min(load->ValidUntilQpc, rails.SampleQpc + dvfs->RailAgeQpc);
-                    hop.Load.ValidUntilQpc = min(hop.Load.ValidUntilQpc, thermalLimit);
+                        hop.Load.ValidUntilQpc = min(hop.Load.ValidUntilQpc, thermalLimit);
                         if ((UINT64)KeQueryPerformanceCounter(NULL).QuadPart >= hop.Load.ValidUntilQpc) {
                             hop.ToRate = 0;
                             status = STATUS_RETRY;
@@ -351,23 +482,57 @@ static VOID ClockWorker(PVOID context)
         previous = sample;
         if (!allowBoost)
             policy = (MALI_LOAD_POLICY){0};
-        if (decision != MaliLoadHold) {
+        MALI_LOAD_DECISION effDecision = decision;
+        if (effDecision == MaliLoadHold) {
+            const ULONG curRate = ReadMfgRate(adapter);
+            const ULONG clampedRate = TargetRate(adapter, dvfs, curRate, MaliLoadHold);
+            if (clampedRate && clampedRate != curRate) {
+                effDecision = (MaliMt6789PllHz(1, clampedRate) < MaliMt6789PllHz(1, curRate))
+                    ? MaliLoadLowerThermal : MaliLoadRaiseQueue;
+            }
+        }
+        if (effDecision != MaliLoadHold) {
             wanted = (MALI_LOAD_REQUEST){
                 .ValidUntilQpc = sample.SampleQpc + 4 * dvfs->FrameQpc,
                 .Epoch = sample.Epoch,
                 .HardwareSubmissions = submissions,
-                .Decision = decision,
+                .Decision = effDecision,
                 .PowerMode = powerMode
             };
         }
         const bool valid = MaliLoadRequestCurrent(&wanted, sample.SampleQpc, sample.Epoch,
                                                    (UINT32)ReadAcquire(&dvfs->PowerMode),
                                                    submissions, sample.QueuedHardwareJobs);
-        if (CanPrepare(dvfs, !valid || decision != MaliLoadHold) && valid &&
+        if (CanPrepare(dvfs, !valid || effDecision != MaliLoadHold) && valid &&
             PrepareHop(adapter, &wanted))
             wanted = (MALI_LOAD_REQUEST){0};
         if (!valid)
             wanted = (MALI_LOAD_REQUEST){0};
+
+        /* Post-downshift rail relaxation: ONLY lower PMIC rails AFTER hardware
+         * frequency has already settled at a lower OPP and no hop is pending. */
+        if ((ULONG)InterlockedCompareExchange(&dvfs->LastRailUv, 0, 0) > QUALIFIED_RAIL_UV &&
+            CanPrepare(dvfs, false)) {
+            const ULONG curRateNow = ReadMfgRate(adapter);
+            const MTK_GPU_OPP *curOppNow = FindOppByRate(curRateNow);
+            if (curOppNow) {
+                const ULONG curReqUvNow = RequiredRailUvForOpp(curOppNow);
+                const ULONG wantRateNow = TargetRate(adapter, dvfs, curRateNow, MaliLoadHold);
+                const MTK_GPU_OPP *wantOppNow = FindOppByRate(wantRateNow);
+                const ULONG wantReqUvNow = wantOppNow ? RequiredRailUvForOpp(wantOppNow) : curReqUvNow;
+                const ULONG floorUv = (curReqUvNow >= wantReqUvNow) ? curReqUvNow : wantReqUvNow;
+                if ((ULONG)InterlockedCompareExchange(&dvfs->LastRailUv, 0, 0) > floorUv) {
+                    RENNSPROJECT_MT6789_GPU_RAILS_QUERY q;
+                    RENNSPROJECT_MT6789_GPU_RAILS_SET s = {
+                        .Magic = RENNSPROJECT_MT6789_GPU_RAILS_SET_MAGIC,
+                        .Size = sizeof(s),
+                        .TargetUv = floorUv,
+                        .Status = STATUS_DEVICE_NOT_READY
+                    };
+                    (VOID)InvokeRails(dvfs, &q, &s);
+                }
+            }
+        }
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -573,7 +738,7 @@ bool MaliMt6789DvfsClockKnown(MTK_WDDM_DEVICE_EXTENSION *adapter)
 
     ULONG rate = ReadMfgRate(adapter);
     if ((rate != dvfs->Uncertain.FromRate && rate != dvfs->Uncertain.ToRate) ||
-        !TargetRate(dvfs, rate, MaliLoadLowerIdle))
+        !TargetRate(adapter, dvfs, rate, MaliLoadLowerIdle))
         rate = RecoverIntermediateRate(adapter, rate, &mailbox);
     if (!rate)
         return false;
@@ -731,7 +896,7 @@ void MaliMt6789DvfsStart(MTK_WDDM_DEVICE_EXTENSION *adapter)
     }
 
     const ULONG rate = ReadMfgRate(adapter);
-    if (!TargetRate(dvfs, rate, MaliLoadLowerIdle))
+    if (!TargetRate(adapter, dvfs, rate, MaliLoadLowerIdle))
         goto fail;
 
     MaliMt6789DvfsResume(adapter);
@@ -744,6 +909,7 @@ void MaliMt6789DvfsStart(MTK_WDDM_DEVICE_EXTENSION *adapter)
     dvfs->Report.SelectedHz = MaliMt6789PllHz(1, rate);
     dvfs->Report.Ups = 0;
     dvfs->Report.Downs = 0;
+    InterlockedExchange(&dvfs->LastRailUv, (LONG)QUALIFIED_RAIL_UV);
     KeReleaseSpinLock(&dvfs->Lock, irql);
 
     OBJECT_ATTRIBUTES attributes;
@@ -800,4 +966,14 @@ ULONG MaliMt6789DvfsGetLiveTempDeciC(const MTK_WDDM_DEVICE_EXTENSION *adapter)
         return 0;
     const LONG deciC = InterlockedCompareExchange((volatile LONG *)&adapter->DvfsThermal.LastTempDeciC, 0, 0);
     return deciC > 0 ? (ULONG)deciC : 0u;
+}
+
+ULONG MaliMt6789DvfsGetLiveRailMv(const MTK_WDDM_DEVICE_EXTENSION *adapter)
+{
+    if (!adapter)
+        return 850u;
+    const LONG uv = InterlockedCompareExchange((volatile LONG *)&adapter->Dvfs.LastRailUv, 0, 0);
+    if (uv >= (LONG)QUALIFIED_RAIL_UV && uv <= (LONG)MAX_TABLE_RAIL_UV)
+        return (ULONG)(uv / 1000L);
+    return 850u;
 }

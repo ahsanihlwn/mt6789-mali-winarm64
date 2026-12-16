@@ -520,6 +520,8 @@ typedef struct _MALI_START_JOB {
     LONG ScaleSeq;
     UINT64 ScaleSourcePa;
     BOOLEAN ScaleFlipOnNextVSync;
+    BOOLEAN InternalCapture;
+    UINT32 CaptureSlot;
 #endif
 } MALI_START_JOB;
 
@@ -564,6 +566,8 @@ MaliStartJob(PVOID context)
     engine->ActiveScaleSeq = job->ScaleSeq;
     engine->ActiveScaleSourcePa = job->ScaleSourcePa;
     engine->ActiveScaleFlipOnNextVSync = job->ScaleFlipOnNextVSync;
+    engine->ActiveInternalCapture = job->InternalCapture;
+    engine->ActiveCaptureSlot = job->CaptureSlot;
 #endif
     InterlockedExchange(&engine->State, MaliEngineRunning);
     MaliWrite(engine, MALI_MMU_IRQ_CLEAR, GPU_AS0_MMU_FAULTS);
@@ -1216,6 +1220,62 @@ MaliStartPendingScaleJob(MTK_WDDM_DEVICE_EXTENSION *adapter)
     }
     return FALSE;
 }
+
+static BOOLEAN
+MaliStartPendingCaptureJob(MTK_WDDM_DEVICE_EXTENSION *adapter)
+{
+    if (!adapter || !adapter->Capture.Ready)
+        return FALSE;
+
+    MALI_WDDM_ENGINE_STATE *engine = &adapter->Engine;
+    const DXGKRNL_INTERFACE *dxgk = &adapter->DxgkInterface;
+    const MTK_WDDM_SOC_DESC *soc = adapter->Adapter.pSocDesc;
+    const MALI_AS0_IO as0 = {engine, MaliAsRead, MaliAsWrite, MaliAsStall, 2000};
+    const UINT slot = soc->Engines[1].JobSlot;
+    if (slot >= MALI_JOB_SLOT_MAX)
+        return FALSE;
+
+    const ULONG present = MaliRead(engine, MALI_JS_PRESENT);
+    const ULONG shaderMask = MaliRead(engine, GPU_SHADER_READY);
+    if ((present & ~0xffffu) || !(present & (1u << slot)) ||
+        !shaderMask || shaderMask == MAXULONG || !MaliJobSlotsIdle(engine, present) ||
+        MaliHasFault(engine))
+        return FALSE;
+
+    UINT64 jobAddr = 0;
+    UINT64 rootAddr = 0;
+    UINT32 capSlot = 0;
+    if (!MaliCaptureTryPrepareJob(&adapter->Capture, &jobAddr, &rootAddr, &capSlot))
+        return FALSE;
+
+    /* Force AS0 reload for capture PT and on next WDDM job. */
+    if (!MaliPrepareJobRoot(engine, &as0, rootAddr, 1ull)) {
+        MaliCaptureAbortJob(&adapter->Capture, capSlot);
+        return FALSE;
+    }
+    engine->ActiveRoot = rootAddr;
+
+    MALI_START_JOB job = {0};
+    job.Engine = engine;
+    job.Address = jobAddr;
+    job.ShaderMask = shaderMask;
+    job.Node = MTK_WDDM_NODE_COMPUTE;
+    job.Slot = slot;
+    job.Fence = 0u;
+    job.DesktopCompositor = FALSE;
+    job.InternalCapture = TRUE;
+    job.CaptureSlot = capSlot;
+
+    BOOLEAN started = FALSE;
+    const NTSTATUS status = dxgk->DxgkCbSynchronizeExecution(
+        dxgk->DeviceHandle, MaliStartJob, &job, 0, &started);
+    if (NT_SUCCESS(status) && started) {
+        InterlockedIncrement((volatile LONG *)&engine->JobDiag.JobsQueued);
+        return TRUE;
+    }
+    MaliCaptureAbortJob(&adapter->Capture, capSlot);
+    return FALSE;
+}
 #endif
 
 typedef struct _MALI_PRESTAGE_JOB {
@@ -1267,7 +1327,8 @@ MaliCanPrestageSameRoot(const MTK_WDDM_DEVICE_EXTENSION *adapter, const MALI_WDD
         return FALSE;
 #endif
 #ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
-    if (job->Present.Signature == MALI_PRESENT_PACKET_SIGNATURE || engine->ActiveInternalScale)
+    if (job->Present.Signature == MALI_PRESENT_PACKET_SIGNATURE ||
+        engine->ActiveInternalScale || engine->ActiveInternalCapture)
         return FALSE;
 #endif
 #ifdef MALI_WDDM_MT6789_DVFS
@@ -1391,8 +1452,10 @@ MaliDrainQueueLocked(MTK_WDDM_DEVICE_EXTENSION *adapter)
         break;
     }
 #ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
-    if (!engine->StopWorker && engine->State == MaliEngineIdle)
-        (VOID)MaliStartPendingScaleJob(adapter);
+    if (!engine->StopWorker && engine->State == MaliEngineIdle) {
+        if (!MaliStartPendingScaleJob(adapter) && engine->State == MaliEngineIdle)
+            (VOID)MaliStartPendingCaptureJob(adapter);
+    }
 #endif
 }
 
@@ -1527,9 +1590,17 @@ MaliServiceJobInterrupt(MTK_WDDM_DEVICE_EXTENSION *adapter, ULONG irqRegister)
                            address);
 #ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
         const BOOLEAN wasInternalScale = engine->ActiveInternalScale;
+        const BOOLEAN wasInternalCapture = engine->ActiveInternalCapture;
+        const UINT32 capSlot = engine->ActiveCaptureSlot;
         engine->ActiveInternalScale = FALSE;
+        engine->ActiveInternalCapture = FALSE;
         engine->ActivePresentCount = 0u;
-        if (wasInternalScale) {
+        if (wasInternalScale || wasInternalCapture) {
+            if (wasInternalCapture) {
+                engine->PendingCaptureSlot = capSlot;
+                engine->PendingCaptureOk = FALSE;
+                InterlockedExchange(&engine->PendingCaptureComplete, 1);
+            }
             engine->PendingFragmentAddr = 0ull;
             engine->ActiveBatchCount = 0u;
             engine->ActiveBatchIndex = 0u;
@@ -1563,6 +1634,12 @@ MaliServiceJobInterrupt(MTK_WDDM_DEVICE_EXTENSION *adapter, ULONG irqRegister)
                            slotStatus, jsState, MaliRead(engine, MALI_MMU_IRQ_RAWSTAT), 0u,
                            MaliRead(engine, MALI_GPU_IRQ_RAWSTAT), 0u, 0ull);
 #ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
+        if (engine->ActiveInternalCapture) {
+            engine->PendingCaptureSlot = engine->ActiveCaptureSlot;
+            engine->PendingCaptureOk = FALSE;
+            InterlockedExchange(&engine->PendingCaptureComplete, 1);
+            engine->ActiveInternalCapture = FALSE;
+        }
         engine->ActiveInternalScale = FALSE;
         engine->ActivePresentCount = 0u;
 #endif
@@ -1573,8 +1650,11 @@ MaliServiceJobInterrupt(MTK_WDDM_DEVICE_EXTENSION *adapter, ULONG irqRegister)
     BOOLEAN descriptorOk = TRUE;
 #ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
     const BOOLEAN internalScale = engine->ActiveInternalScale;
+    const BOOLEAN internalCapture = engine->ActiveInternalCapture;
+    const UINT32 captureSlot = engine->ActiveCaptureSlot;
     const UINT32 presentCount = engine->ActivePresentCount;
     engine->ActiveInternalScale = FALSE;
+    engine->ActiveInternalCapture = FALSE;
     engine->ActivePresentCount = 0u;
     if (!(pending & error) && !(MaliRead(engine, MALI_JOB_IRQ_RAWSTAT) & error) &&
         slotStatus == MALI_JS_STATUS_NO_EXCEPTION && !(mmuStatus & GPU_AS0_MMU_FAULTS) &&
@@ -1608,7 +1688,12 @@ MaliServiceJobInterrupt(MTK_WDDM_DEVICE_EXTENSION *adapter, ULONG irqRegister)
                            slotStatus, pending, mmuStatus, mmuFaultStatus,
                            gpuStatus, gpuFaultStatus, rawFaultAddress);
 #ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
-        if (internalScale) {
+        if (internalScale || internalCapture) {
+            if (internalCapture) {
+                engine->PendingCaptureSlot = captureSlot;
+                engine->PendingCaptureOk = FALSE;
+                InterlockedExchange(&engine->PendingCaptureComplete, 1);
+            }
             InterlockedExchange(&engine->State, MaliEngineResetRequired);
             dxgk->DxgkCbQueueDpc(dxgk->DeviceHandle);
             return TRUE;
@@ -1623,6 +1708,18 @@ MaliServiceJobInterrupt(MTK_WDDM_DEVICE_EXTENSION *adapter, ULONG irqRegister)
         InterlockedExchange(&engine->State, MaliEngineResetRequired);
     } else {
 #ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
+        if (internalCapture) {
+            engine->PendingCaptureSlot = captureSlot;
+            engine->PendingCaptureOk = TRUE;
+            InterlockedExchange(&engine->PendingCaptureComplete, 1);
+            InterlockedIncrement((volatile LONG *)&engine->JobDiag.JobsCompleted);
+#ifdef MALI_WDDM_CLOCK_LOAD_PROBE
+            MaliLoadComplete(&engine->Load, KeQueryPerformanceCounter(NULL).QuadPart);
+#endif
+            InterlockedExchange(&engine->State, MaliEngineIdle);
+            dxgk->DxgkCbQueueDpc(dxgk->DeviceHandle);
+            return TRUE;
+        }
         if (internalScale) {
             if (adapter->Scanout && adapter->Scanout->Scale.Ready && engine->ActiveScaleShadowIdx < 2u) {
                 MALI_WDDM_SCANOUT_SCALE_STATE *scale = &adapter->Scanout->Scale;
@@ -1732,6 +1829,21 @@ MaliServiceJobInterrupt(MTK_WDDM_DEVICE_EXTENSION *adapter, ULONG irqRegister)
         InterlockedIncrement((volatile LONG *)&engine->JobDiag.JobsCompleted);
         if (engine->ActiveDesktopCompositor)
             InterlockedIncrement64(&engine->CompositorGraphicsCompleted);
+#ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
+        if (presentCount && adapter->Scanout &&
+            InterlockedCompareExchange(&adapter->Capture.Active, 0, 0) != 0 &&
+            adapter->Scanout->Present.Current.DisplayAddress != 0) {
+            const MTK_DISP_PRIMARY cur = adapter->Scanout->Present.Current;
+            const UCHAR capRot =
+                adapter->CommittedDisplay.Rotation == D3DKMDT_VPPR_ROTATE90  ? 1u :
+                adapter->CommittedDisplay.Rotation == D3DKMDT_VPPR_ROTATE180 ? 2u :
+                adapter->CommittedDisplay.Rotation == D3DKMDT_VPPR_ROTATE270 ? 3u : 0u;
+            (VOID)MaliCaptureNotifyFrameEx(&adapter->Capture,
+                cur.DisplayAddress, cur.Width, cur.Height, cur.Pitch, cur.MappedBytes,
+                adapter->CommittedDisplay.Rendering.PixelFormat == D3DDDIFMT_A8B8G8R8,
+                capRot);
+        }
+#endif
 
         /* < 3 us ISR-to-ISR back-to-back chaining for pre-staged same-root
          * hardware jobs (e.g. DWM multi-window & Acrylic bursts): kicks the
@@ -1878,8 +1990,27 @@ MaliWddmInterruptRoutine(IN_CONST_PVOID deviceContext, IN_ULONG messageNumber)
             adapter->DxgkInterface.DxgkCbNotifyInterrupt(adapter->DxgkInterface.DeviceHandle, &notification);
             InterlockedIncrement((volatile LONG *)&adapter->DispDiag.VsyncNotifiedCount);
         }
+#ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
+        const UCHAR capRot =
+            adapter->CommittedDisplay.Rotation == D3DKMDT_VPPR_ROTATE90  ? 1u :
+            adapter->CommittedDisplay.Rotation == D3DKMDT_VPPR_ROTATE180 ? 2u :
+            adapter->CommittedDisplay.Rotation == D3DKMDT_VPPR_ROTATE270 ? 3u : 0u;
+        const BOOLEAN wakeCapture = displayInterrupt &&
+            InterlockedCompareExchange(&adapter->Capture.Active, 0, 0) != 0 &&
+            scanout->Present.Current.DisplayAddress != 0 &&
+            MaliCaptureNotifyFrameEx(&adapter->Capture,
+                scanout->Present.Current.DisplayAddress,
+                scanout->Present.Current.Width,
+                scanout->Present.Current.Height,
+                scanout->Present.Current.Pitch,
+                scanout->Present.Current.MappedBytes,
+                adapter->CommittedDisplay.Rendering.PixelFormat == D3DDDIFMT_A8B8G8R8,
+                capRot);
+#else
+        const BOOLEAN wakeCapture = FALSE;
+#endif
         InterlockedExchange(&scanout->Busy, 0);
-        if (notify || wakeScale) {
+        if (notify || wakeScale || wakeCapture) {
             adapter->DxgkInterface.DxgkCbQueueDpc(adapter->DxgkInterface.DeviceHandle);
         }
         return displayInterrupt || jobInterrupt;
@@ -1897,6 +2028,13 @@ MaliWddmDpcRoutine(IN_CONST_PVOID deviceContext)
 
     if (adapter && adapter->DxgkInterface.DxgkCbNotifyDpc) {
         MALI_WDDM_ENGINE_STATE *engine = &adapter->Engine;
+#ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
+        if (InterlockedCompareExchange(&engine->PendingCaptureComplete, 0, 1) == 1) {
+            MaliCaptureCompleteJob(&adapter->Capture,
+                                   engine->PendingCaptureSlot,
+                                   engine->PendingCaptureOk);
+        }
+#endif
         if (engine->PagingWaitActive &&
             InterlockedCompareExchange(&engine->State, MaliEngineRunning, MaliEngineRunning) != MaliEngineRunning)
             KeSetEvent(&engine->PagingJobRetired, IO_NO_INCREMENT, FALSE);
@@ -2076,6 +2214,10 @@ MaliWddmResetFromTimeout(IN_CONST_HANDLE hAdapter)
 #ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
                 engine->ActivePresentCount = 0u;
                 engine->ActiveInternalScale = FALSE;
+                if (engine->ActiveInternalCapture) {
+                    engine->ActiveInternalCapture = FALSE;
+                    MaliCaptureCompleteJob(&adapter->Capture, engine->ActiveCaptureSlot, FALSE);
+                }
 #endif
                 MaliClearQueue(engine);
                 RtlZeroMemory((PVOID)engine->Preempt, sizeof(engine->Preempt));

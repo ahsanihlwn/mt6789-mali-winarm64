@@ -501,10 +501,12 @@ NTSTATUS MtkWddmAdapterQueryAdapterInfo(
             RtlZeroMemory(pPerf, sizeof(*pPerf));
 #ifdef MALI_WDDM_MT6789_DVFS
             pPerf->Frequency = (ULONGLONG)MaliMt6789DvfsGetLiveHz(device);
+            pPerf->Voltage = MaliMt6789DvfsGetLiveRailMv(device);
+#else
+            pPerf->Voltage = 850u;
 #endif
             pPerf->MaxFrequency = 990000000ULL;
-            pPerf->MaxFrequencyOC = 990000000ULL;
-            pPerf->Voltage = 850u;
+            pPerf->MaxFrequencyOC = 1100000000ULL;
             pPerf->VoltageMax = 850u;
             pPerf->VoltageMaxOC = 900u;
 #if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_5)
@@ -932,6 +934,9 @@ MaliWddmDestroyProcess(IN_CONST_HANDLE adapter, IN_CONST_HANDLE processHandle)
         return STATUS_INVALID_HANDLE;
 #ifdef MALI_WDDM_DIRECT_MEMORY
     MTK_WDDM_DEVICE_EXTENSION *device = (MTK_WDDM_DEVICE_EXTENSION *)adapter;
+#ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
+    MaliCaptureStopForProcess(&device->Capture, IoGetCurrentProcess());
+#endif
     if (InterlockedCompareExchangePointer(&device->DirectPagingProcess, NULL, process) == process) {
         MaliWddmClearDirectFills(device, process);
 #ifdef MALI_WDDM_PAGING_COPY

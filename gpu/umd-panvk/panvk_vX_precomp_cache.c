@@ -58,6 +58,8 @@ panvk_get_precompiled_locked(struct panvk_precomp_cache *cache,
       return cache->precomp[program];
 
    const uint32_t *bin = cache->programs[program];
+   fprintf(stderr, "DBG precomp cache program=%u bin=%p cache=%p\n",
+           program, (void *)bin, (void *)cache);
    const struct bifrost_precompiled_kernel_info *info = (void *)bin;
    const void *binary = (const uint8_t *)bin + sizeof(*info);
    struct pan_compute_dim local_dim = {
@@ -70,6 +72,9 @@ panvk_get_precompiled_locked(struct panvk_precomp_cache *cache,
    VkResult result = panvk_per_arch(create_shader_from_binary)(
       cache->dev, &info->info, local_dim, binary, info->binary_size, &shader);
 
+   fprintf(stderr, "DBG precomp create result=%d shader=%p bin_size=%u lsz=%u,%u,%u\n",
+           (int)result, (void *)shader, info->binary_size,
+           info->local_size_x, info->local_size_y, info->local_size_z);
    if (result != VK_SUCCESS)
       return NULL;
 
