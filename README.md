@@ -54,8 +54,8 @@ Today this is a full **WDDM 2.9 display + 6-API 3D/compute driver (`0.2.146.47`)
 ### Windows 11 Desktop (DWM Hardware Accelerated + Mica)
 ![Windows 11 Desktop with Mica](screenshots/desktop-mica.png)
 
-### Live GPU Telemetry, DVFS, PCIe View & Vulkan 1.3 (`mali_gpu_info.exe`)
-![ARM Mali-G57 MC2 Live Telemetry and Vulkan 1.3](screenshots/gpu-telemetry-vulkan.png)
+### Live GPU Telemetry, 6-API Status, DVFS & Vulkan 1.3 (`mali_gpu_info.exe`, `mali_ctrl_cli.exe`, `rmax.exe`)
+![ARM Mali-G57 MC2 Live Telemetry, 6-API Status and Vulkan 1.3](screenshots/gpu-telemetry-vulkan.png)
 
 ---
 
