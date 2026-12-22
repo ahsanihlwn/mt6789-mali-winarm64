@@ -92,7 +92,7 @@ pub fn compat_root_dir() -> Option<PathBuf> {
         }
     }
     for fallback in [
-        PathBuf::from(r"C:\P13Stage\RMax\compat"),
+        PathBuf::from(r"C:\ProgramData\RennsProject\RMax\compat"),
         PathBuf::from(r"C:\ProgramData\RennsProject\RMax\compat"),
     ] {
         if fallback.is_dir() {

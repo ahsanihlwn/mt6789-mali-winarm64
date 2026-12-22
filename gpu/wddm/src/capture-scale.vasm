@@ -1,14 +1,25 @@
-# BGRA8/ABGR8 affine-rotated scaler with opaque black letterbox/pillarbox.
+# BGRA8/ABGR8 affine-rotated 2x2 bilinear scaler with opaque black letterbox/pillarbox.
+# Bit-exact at 1:1 (when StepX == 0x10000, StepY == 0x10000, OffsetX == 0, OffsetY == 0).
+# Smooth 4-tap bilinear / 2x2 box antialiasing when downscaling.
 # r60/r61 contain global destination (x, y).
-# u3 = 64-bit DstBaseVa, u4 = 64-bit SrcOriginVa (pre-offset for rotation).
-# u5.w0 = DstWidth,   u5.w1 = DstPitch (bytes).
-# u6.w0 = VpX,        u6.w1 = VpW.
-# u7.w0 = VpY,        u7.w1 = VpH.
-# u8.w0 = StepX,      u8.w1 = StepY  (16.16 fixed-point: (Log << 16) / Vp).
-# u9.w0 = SrcColStep, u9.w1 = SrcRowStep (signed byte steps per logical pixel).
-# u10.w0 = BorderColor (0xFF000000).
+# u3  = 64-bit DstBaseVa
+# u4  = 64-bit SrcOriginVa (pre-offset for rotation)
+# u5.w0 = DstWidth,    u5.w1 = DstPitch (bytes)
+# u6.w0 = VpX,         u6.w1 = VpW
+# u7.w0 = VpY,         u7.w1 = VpH
+# u8.w0 = StepX,       u8.w1 = StepY  (16.16 fixed-point: (Log << 16) / Vp)
+# u9.w0 = SrcColStep,  u9.w1 = SrcRowStep (signed byte steps per logical pixel)
+# u10.w0 = BorderColor (0xFF000000), u10.w1 = 0x00FF00FF (RB/GA mask)
+# u11.w0 = LogW - 1,   u11.w1 = LogH - 1 (inclusive clamp bounds)
+# u12.w0 = OffsetX,    u12.w1 = OffsetY  (16.16 center offset when downscaling)
+# u13.w0 = 0xFF00FF00, u13.w1 = 256 (0x100)
+# u14.w0 = 0x000000FF, u14.w1 = 0 (reserved; shift-by-8 uses 0x0B0A0908.b00)
+# u15.w0 = 1 (integer 1 for x0+1 / y0+1)
+#
+# Bounds check: if (x >= DstWidth) skip to NOP.end
 ICMP_OR.u32.ge.m1 r0, r60, u5.w0, 0x0
-BRANCHZ.reconverge r0^, offset:28
+BRANCHZ.reconverge r0^, offset:92
+# Compute destination pixel address [r2:r3] = DstBaseVa + y*DstPitch + x*4
 IMUL.i32 r2, r61, u5.w1
 LSHIFT_OR.i32 r4, r60, 0x3020100.b22, 0x0
 IADD.u32 r4, r4^, r2^
@@ -16,25 +27,112 @@ MOV.i32 r5, 0x0
 MOV.i32 r2, u3.w0
 MOV.i32 r3, u3.w1
 SHADDX.s64 [r2:r3], [r2^:r3^], [r4^:r5^], shift:0x0
+# Viewport test: dx = x - VpX, dy = y - VpY
 ISUB.u32 r0, r60^, u6.w0
 ISUB.u32 r1, r61^, u7.w0
 MOV.i32 r4, u10.w0
 ICMP_OR.u32.ge.m1 r5, r0, u6.w1, 0x0
 ICMP_OR.u32.ge.m1 r5, r1, u7.w1, r5^
-BRANCHZ.reconverge r5^, offset:14
+BRANCHZ.reconverge r5^, offset:78
+# Compute 16.16 source coords: fx = dx*StepX + OffsetX, fy = dy*StepY + OffsetY
 IMUL.i32 r0, r0^, u8.w0
+IADD.u32 r0, r0^, u12.w0
 IMUL.i32 r1, r1^, u8.w1
-RSHIFT_OR.i32 r0, r0^, 0x13121110.b00, 0x0
-RSHIFT_OR.i32 r1, r1^, 0x13121110.b00, 0x0
-IMUL.i32 r0, r0^, u9.w0
-IMUL.i32 r1, r1^, u9.w1
-IADD.u32 r0, r0^, r1^
+IADD.u32 r1, r1^, u12.w1
+# Integer coords x0 = fx >> 16, y0 = fy >> 16
+RSHIFT_OR.i32 r6, r0, 0x13121110.b00, 0x0
+RSHIFT_OR.i32 r7, r1, 0x13121110.b00, 0x0
+# Fractional 8-bit weights: wx = (fx >> 8) & 0xFF, wy = (fy >> 8) & 0xFF
+RSHIFT_AND.i32 r8, r0^, 0xB0A0908.b00, u14.w0
+RSHIFT_AND.i32 r9, r1^, 0xB0A0908.b00, u14.w0
+# Clamped x1 = (x0 >= LogW-1) ? x0 : (x0 + 1) ; y1 = (y0 >= LogH-1) ? y0 : (y0 + 1)
+IADD.u32 r10, r6, u15.w0
+CSEL.u32.ge r10, r6, u11.w0, r6, r10^
+IADD.u32 r11, r7, u15.w0
+CSEL.u32.ge r11, r7, u11.w1, r7, r11^
+# Compute byte offsets: ox0 = x0*ColStep, ox1 = x1*ColStep, oy0 = y0*RowStep, oy1 = y1*RowStep
+IMUL.i32 r6, r6^, u9.w0
+IMUL.i32 r10, r10^, u9.w0
+IMUL.i32 r7, r7^, u9.w1
+IMUL.i32 r11, r11^, u9.w1
+# Issue all 4 texture loads back-to-back on slot0 (pipelined memory latency!)
+# p00 at ox0 + oy0 -> r14
+IADD.u32 r0, r6, r7
 ARSHIFT_OR.i32 r1, r0, 0x1F1E1D1C.b33, 0x0
 MOV.i32 r4, u4.w0
 MOV.i32 r5, u4.w1
 SHADDX.s64 [r0:r1], [r4^:r5^], [r0^:r1^], shift:0x0
-LOAD.i32.unsigned.slot0 @r4, [r0^:r1^], offset:0
+LOAD.i32.unsigned.slot0 @r14, [r0^:r1^], offset:0
+# p10 at ox1 + oy0 -> r15
+IADD.u32 r0, r10, r7^
+ARSHIFT_OR.i32 r1, r0, 0x1F1E1D1C.b33, 0x0
+MOV.i32 r4, u4.w0
+MOV.i32 r5, u4.w1
+SHADDX.s64 [r0:r1], [r4^:r5^], [r0^:r1^], shift:0x0
+LOAD.i32.unsigned.slot0 @r15, [r0^:r1^], offset:0
+# p01 at ox0 + oy1 -> r48
+IADD.u32 r0, r6^, r11
+ARSHIFT_OR.i32 r1, r0, 0x1F1E1D1C.b33, 0x0
+MOV.i32 r4, u4.w0
+MOV.i32 r5, u4.w1
+SHADDX.s64 [r0:r1], [r4^:r5^], [r0^:r1^], shift:0x0
+LOAD.i32.unsigned.slot0 @r48, [r0^:r1^], offset:0
+# p11 at ox1 + oy1 -> r49
+IADD.u32 r0, r10^, r11^
+ARSHIFT_OR.i32 r1, r0, 0x1F1E1D1C.b33, 0x0
+MOV.i32 r4, u4.w0
+MOV.i32 r5, u4.w1
+SHADDX.s64 [r0:r1], [r4^:r5^], [r0^:r1^], shift:0x0
+LOAD.i32.unsigned.slot0 @r49, [r0^:r1^], offset:0
+# Prepare inverse weights & RB mask while loads are in flight!
+# Note: 32-per-thread register file has ONLY r0..r15 and r48..r63!
+ISUB.u32 r12, u13.w1, r8
+ISUB.u32 r13, u13.w1, r9
+MOV.i32 r50, u10.w1
+# Wait for all 4 loads
 NOP.wait0
+# --- Horizontal lerp top row: (p00 * ix + p10 * wx) >> 8 ---
+# top_rb -> r6
+LSHIFT_AND.i32 r0, r14, 0x0.b00, r50
+LSHIFT_AND.i32 r1, r15, 0x0.b00, r50
+IMUL.i32 r0, r0^, r12
+IMUL.i32 r1, r1^, r8
+IADD.u32 r0, r0^, r1^
+RSHIFT_AND.i32 r6, r0^, 0xB0A0908.b00, r50
+# top_ga -> r7
+RSHIFT_AND.i32 r0, r14^, 0xB0A0908.b00, r50
+RSHIFT_AND.i32 r1, r15^, 0xB0A0908.b00, r50
+IMUL.i32 r0, r0^, r12
+IMUL.i32 r1, r1^, r8
+IADD.u32 r0, r0^, r1^
+RSHIFT_AND.i32 r7, r0^, 0xB0A0908.b00, r50
+# --- Horizontal lerp bottom row: (p01 * ix + p11 * wx) >> 8 ---
+# bot_rb -> r10
+LSHIFT_AND.i32 r0, r48, 0x0.b00, r50
+LSHIFT_AND.i32 r1, r49, 0x0.b00, r50
+IMUL.i32 r0, r0^, r12
+IMUL.i32 r1, r1^, r8
+IADD.u32 r0, r0^, r1^
+RSHIFT_AND.i32 r10, r0^, 0xB0A0908.b00, r50
+# bot_ga -> r11
+RSHIFT_AND.i32 r0, r48^, 0xB0A0908.b00, r50
+RSHIFT_AND.i32 r1, r49^, 0xB0A0908.b00, r50
+IMUL.i32 r0, r0^, r12^
+IMUL.i32 r1, r1^, r8^
+IADD.u32 r0, r0^, r1^
+RSHIFT_AND.i32 r11, r0^, 0xB0A0908.b00, r50
+# --- Vertical lerp: out_rb = ((top_rb*iy + bot_rb*wy) >> 8) & 0x00FF00FF ---
+IMUL.i32 r0, r6^, r13
+IMUL.i32 r1, r10^, r9
+IADD.u32 r0, r0^, r1^
+RSHIFT_AND.i32 r6, r0^, 0xB0A0908.b00, r50^
+# --- Vertical lerp: out_ga = (top_ga*iy + bot_ga*wy) & 0xFF00FF00 ---
+IMUL.i32 r0, r7^, r13^
+IMUL.i32 r1, r11^, r9^
+IADD.u32 r0, r0^, r1^
+LSHIFT_AND.i32 r7, r0^, 0x0.b00, u13.w0
+# Combine r4 = out_rb | out_ga
+LSHIFT_OR.i32 r4, r6^, 0x0.b00, r7^
 NOP.reconverge
 STORE.i32.slot0 @r4, [r2^:r3^], offset:0
 NOP.end

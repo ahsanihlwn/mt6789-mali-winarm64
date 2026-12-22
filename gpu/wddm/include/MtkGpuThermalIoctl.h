@@ -5,8 +5,6 @@
 #define MTK_GPU_THERMAL_READ       CTL_CODE(FILE_DEVICE_UNKNOWN, 0x883, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define MTK_GPU_THERMAL_READ_TIMED CTL_CODE(FILE_DEVICE_UNKNOWN, 0x884, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define MTK_GPU_THERMAL_CALLBACK   L"\\Callback\\MtkGpuThermalSample"
-/* Legacy board thermal provider callback (compatible ABI v2). */
-#define MTK_GPU_THERMAL_CALLBACK_COMPAT L"\\Callback\\P13GpuThermalSample"
 
 typedef enum {
     MtkGpuThermalValid,

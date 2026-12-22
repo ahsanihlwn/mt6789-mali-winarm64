@@ -34,6 +34,7 @@ const MALI_CTRL_CAP_STOCK_1100_OPTIN: u32 = 1 << 5;
 const MALI_CTRL_FLAG_OC_ENABLE: u32 = 1 << 0;
 
 const MALI_CAPTURE_FLAG_ASPECT_FIT: u32 = 1 << 1;
+const MALI_CAPTURE_FMT_ABGR8888: u32 = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -289,7 +290,7 @@ fn resolve_capture_dims(res: &str) -> (u32, u32) {
         "720p" => (1280, 720),
         "1080p" => (1920, 1080),
         "1440p" | "Native" => (1920, 1200),
-        _ => (1280, 720),
+        _ => (1920, 1200),
     }
 }
 
@@ -680,11 +681,11 @@ impl MaliWddmDriver {
             },
             tuning,
             record: RecordConfig {
-                resolution: "720p".to_string(),
+                resolution: "Native".to_string(),
                 fps: 30,
                 codec: VideoCodec::H264,
                 bitrate_mbps: 16,
-                audio: AudioSource::Muted,
+                audio: AudioSource::SystemOnly,
                 instant_replay: false,
                 replay_seconds: 15,
                 output_dir: out_dir.to_string_lossy().to_string(),
@@ -845,7 +846,7 @@ impl MaliWddmDriver {
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if ext != "mp4" && ext != "avi" && ext != "bmp" {
+                if ext != "mp4" && ext != "png" && ext != "avi" && ext != "bmp" {
                     continue;
                 }
                 let meta = match entry.metadata() {
@@ -856,7 +857,8 @@ impl MaliWddmDriver {
                 let size_mb = (meta.len() as f64 / (1024.0 * 1024.0)) as f32;
                 let fname = entry.file_name().to_string_lossy().to_string();
                 let spec = match ext.as_str() {
-                    "mp4" => "MaliCapture · MP4".to_string(),
+                    "mp4" => "MaliCapture · MF H.264/AAC MP4".to_string(),
+                    "png" => "MaliCapture · Lossless 1920x1200 PNG".to_string(),
                     "avi" => "MaliCapture · Lossless AVI".to_string(),
                     _ => "MaliCapture · Upright BMP Snapshot".to_string(),
                 };
@@ -864,7 +866,11 @@ impl MaliWddmDriver {
                     modified,
                     CaptureClip {
                         filename: fname,
-                        duration_label: if ext == "bmp" { "Snapshot".into() } else { "Video".into() },
+                        duration_label: if ext == "png" || ext == "bmp" {
+                            "Screenshot".into()
+                        } else {
+                            "Video".into()
+                        },
                         size_mb,
                         spec_label: spec,
                     },
@@ -897,19 +903,13 @@ impl MaliWddmDriver {
         let fps = self.record.fps.clamp(15, 60);
         let bitrate = self.record.bitrate_mbps.clamp(4, 50);
         let codec = self.record.codec;
+        let audio_src = self.record.audio;
         let stamp = unix_stamp();
-        let ffmpeg = find_ffmpeg();
-        let (out_path, spec_label) = if ffmpeg.is_some() {
-            (
-                out_dir.join(format!("rmax_capture_{}.mp4", stamp)),
-                format!("{}x{} · {} FPS · {}", w, h, fps, codec.label()),
-            )
-        } else {
-            (
-                out_dir.join(format!("rmax_capture_{}.avi", stamp)),
-                format!("{}x{} · {} FPS · Lossless AVI", w, h, fps),
-            )
-        };
+        let out_path = out_dir.join(format!("rmax_capture_{}.mp4", stamp));
+        let spec_label = format!(
+            "{}x{} · {} FPS · {} · {}",
+            w, h, fps, codec.label(), audio_src.label()
+        );
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let frames_written = Arc::new(AtomicU64::new(0));
@@ -929,7 +929,50 @@ impl MaliWddmDriver {
                 return;
             }
 
-            if let Some(ff_bin) = ffmpeg {
+            let wasapi = super::media_encoder::WasapiAudioCapturer::start(audio_src);
+            if let Ok(mut mf) = super::media_encoder::MfMp4Writer::create(
+                &path_bg,
+                w,
+                h,
+                fps,
+                bitrate,
+                codec,
+                wasapi.is_some(),
+            ) {
+                let mut frame = MaliCtrlCapturedFrame::default();
+                while !stop_bg.load(Ordering::Relaxed) {
+                    if unsafe { (cap_acquire)(cap_sess, 100, &mut frame) } != 0 {
+                        if !frame.data.is_null() && frame.width >= w && frame.height >= h {
+                            let slice = unsafe {
+                                std::slice::from_raw_parts(
+                                    frame.data,
+                                    (frame.pitch as usize) * (frame.height as usize),
+                                )
+                            };
+                            let rgb_swap = frame.pixel_format == MALI_CAPTURE_FMT_ABGR8888;
+                            if mf.write_bgra_frame(slice, frame.pitch, rgb_swap, frame.qpc_timestamp).is_ok() {
+                                frames_bg.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        unsafe { (cap_release)(cap_sess) };
+                    }
+                    if let Some(ref audio) = wasapi {
+                        let pcm = audio.take_pcm_i16();
+                        if !pcm.is_empty() {
+                            let _ = mf.write_audio_pcm_i16(&pcm);
+                        }
+                    }
+                }
+                if let Some(ref audio) = wasapi {
+                    let pcm = audio.take_pcm_i16();
+                    if !pcm.is_empty() {
+                        let _ = mf.write_audio_pcm_i16(&pcm);
+                    }
+                }
+                drop(wasapi);
+                let _ = mf.finish();
+            } else if let Some(ff_bin) = find_ffmpeg() {
+                drop(wasapi);
                 let vcodec = match codec {
                     VideoCodec::H265 => "libx265",
                     _ => "libx264",
@@ -983,25 +1026,29 @@ impl MaliWddmDriver {
                     }
                     let _ = child.wait();
                 }
-            } else if let Ok(mut avi) = SimpleAviWriter::create(&path_bg, w, h, fps) {
-                let mut frame = MaliCtrlCapturedFrame::default();
-                while !stop_bg.load(Ordering::Relaxed) {
-                    if unsafe { (cap_acquire)(cap_sess, 200, &mut frame) } != 0 {
-                        if !frame.data.is_null() && frame.width == w && frame.height == h {
-                            let slice = unsafe {
-                                std::slice::from_raw_parts(
-                                    frame.data,
-                                    (frame.pitch as usize) * (frame.height as usize),
-                                )
-                            };
-                            if avi.write_bgra_frame(frame.pitch, slice).is_ok() {
-                                frames_bg.fetch_add(1, Ordering::Relaxed);
+            } else {
+                drop(wasapi);
+                let avi_path = path_bg.with_extension("avi");
+                if let Ok(mut avi) = SimpleAviWriter::create(&avi_path, w, h, fps) {
+                    let mut frame = MaliCtrlCapturedFrame::default();
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        if unsafe { (cap_acquire)(cap_sess, 200, &mut frame) } != 0 {
+                            if !frame.data.is_null() && frame.width == w && frame.height == h {
+                                let slice = unsafe {
+                                    std::slice::from_raw_parts(
+                                        frame.data,
+                                        (frame.pitch as usize) * (frame.height as usize),
+                                    )
+                                };
+                                if avi.write_bgra_frame(frame.pitch, slice).is_ok() {
+                                    frames_bg.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
+                            unsafe { (cap_release)(cap_sess) };
                         }
-                        unsafe { (cap_release)(cap_sess) };
                     }
+                    let _ = avi.finish();
                 }
-                let _ = avi.finish();
             }
 
             unsafe {
@@ -1018,6 +1065,143 @@ impl MaliWddmDriver {
             spec_label,
             handle: Some(handle),
         });
+    }
+
+    pub fn cli_capture_snapshot(&mut self, out_path: &Path, width: u32, height: u32) -> Result<String, String> {
+        let (Some(cap_start), Some(cap_acquire), Some(cap_release), Some(cap_stop)) = (
+            self.api.cap_start,
+            self.api.cap_acquire,
+            self.api.cap_release,
+            self.api.cap_stop,
+        ) else {
+            return Err("MaliCapture API unavailable".to_string());
+        };
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        if unsafe { (cap_start)(self.session, width, height, 30, 2, MALI_CAPTURE_FLAG_ASPECT_FIT) } == 0 {
+            return Err("MaliCtrlCaptureStart failed".to_string());
+        }
+        let mut frame = MaliCtrlCapturedFrame::default();
+        let res = if unsafe { (cap_acquire)(self.session, 2500, &mut frame) } != 0 {
+            let r = if !frame.data.is_null() && frame.width > 0 && frame.height > 0 {
+                let slice = unsafe {
+                    std::slice::from_raw_parts(
+                        frame.data,
+                        (frame.pitch as usize) * (frame.height as usize),
+                    )
+                };
+                let rgb_swap = frame.pixel_format == MALI_CAPTURE_FMT_ABGR8888;
+                super::media_encoder::write_png_bgra(
+                    out_path,
+                    frame.width,
+                    frame.height,
+                    frame.pitch,
+                    slice,
+                    rgb_swap,
+                )
+                .map(|_| format!("SNAPSHOT_PNG_OK {}x{} fmt={} path={}", frame.width, frame.height, frame.pixel_format, out_path.display()))
+                .map_err(|e| format!("PNG write failed: {}", e))
+            } else {
+                Err("Captured frame buffer empty".to_string())
+            };
+            unsafe { (cap_release)(self.session) };
+            r
+        } else {
+            Err("MaliCtrlCaptureAcquireFrame timed out".to_string())
+        };
+        unsafe { (cap_stop)(self.session) };
+        res
+    }
+
+    pub fn cli_record_mp4(
+        &mut self,
+        out_path: &Path,
+        secs: u32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        audio_src: AudioSource,
+    ) -> Result<String, String> {
+        let (Some(cap_start), Some(cap_acquire), Some(cap_release), Some(cap_stop)) = (
+            self.api.cap_start,
+            self.api.cap_acquire,
+            self.api.cap_release,
+            self.api.cap_stop,
+        ) else {
+            return Err("MaliCapture API unavailable".to_string());
+        };
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let fps = fps.clamp(15, 60);
+        if unsafe { (cap_start)(self.session, width, height, fps, 4, MALI_CAPTURE_FLAG_ASPECT_FIT) } == 0 {
+            return Err("MaliCtrlCaptureStart failed".to_string());
+        }
+        let wasapi = super::media_encoder::WasapiAudioCapturer::start(audio_src);
+        let mut mf = match super::media_encoder::MfMp4Writer::create(
+            out_path,
+            width,
+            height,
+            fps,
+            16,
+            VideoCodec::H264,
+            wasapi.is_some(),
+        ) {
+            Ok(w) => w,
+            Err(e) => {
+                unsafe { (cap_stop)(self.session) };
+                return Err(e);
+            }
+        };
+
+        let start = Instant::now();
+        let target = std::time::Duration::from_secs(secs.clamp(1, 300) as u64);
+        let mut frames_ok: u64 = 0;
+        let mut audio_chunks: u64 = 0;
+        let mut frame = MaliCtrlCapturedFrame::default();
+        while start.elapsed() < target {
+            if unsafe { (cap_acquire)(self.session, 150, &mut frame) } != 0 {
+                if !frame.data.is_null() && frame.width >= width && frame.height >= height {
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(
+                            frame.data,
+                            (frame.pitch as usize) * (frame.height as usize),
+                        )
+                    };
+                    let rgb_swap = frame.pixel_format == MALI_CAPTURE_FMT_ABGR8888;
+                    if mf.write_bgra_frame(slice, frame.pitch, rgb_swap, frame.qpc_timestamp).is_ok() {
+                        frames_ok += 1;
+                    }
+                }
+                unsafe { (cap_release)(self.session) };
+            }
+            if let Some(ref a) = wasapi {
+                let pcm = a.take_pcm_i16();
+                if !pcm.is_empty() && mf.write_audio_pcm_i16(&pcm).is_ok() {
+                    audio_chunks += 1;
+                }
+            }
+        }
+        if let Some(ref a) = wasapi {
+            let pcm = a.take_pcm_i16();
+            if !pcm.is_empty() && mf.write_audio_pcm_i16(&pcm).is_ok() {
+                audio_chunks += 1;
+            }
+        }
+        drop(wasapi);
+        let fin = mf.finish();
+        unsafe { (cap_stop)(self.session) };
+        fin?;
+        let bytes = fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+        Ok(format!(
+            "RECORD_MP4_OK {}x{}@{}fps codec={} audio={} frames={} audio_chunks={} bytes={} path={}",
+            width, height, fps, mf.active_codec_label, mf.has_audio, frames_ok, audio_chunks, bytes, out_path.display()
+        ))
     }
 
     fn stop_recording_internal(&mut self) {
@@ -1180,41 +1364,14 @@ impl GpuDriver for MaliWddmDriver {
     }
 
     fn save_instant_replay(&mut self) {
-        // Capture one crisp upright-landscape snapshot via native MaliCapture
+        // Capture one crisp native 1920x1200 lossless PNG screenshot via native MaliCapture
         if self.active_recording.is_some() {
             return;
         }
-        let (Some(cap_start), Some(cap_acquire), Some(cap_release), Some(cap_stop)) = (
-            self.api.cap_start,
-            self.api.cap_acquire,
-            self.api.cap_release,
-            self.api.cap_stop,
-        ) else {
-            return;
-        };
-
         let out_dir = PathBuf::from(&self.record.output_dir);
         let _ = fs::create_dir_all(&out_dir);
-        let (w, h) = resolve_capture_dims(&self.record.resolution);
-        let out_path = out_dir.join(format!("rmax_snapshot_{}.bmp", unix_stamp()));
-
-        if unsafe { (cap_start)(self.session, w, h, 30, 2, MALI_CAPTURE_FLAG_ASPECT_FIT) } != 0 {
-            let mut frame = MaliCtrlCapturedFrame::default();
-            if unsafe { (cap_acquire)(self.session, 2000, &mut frame) } != 0 {
-                if !frame.data.is_null() && frame.width > 0 && frame.height > 0 {
-                    let slice = unsafe {
-                        std::slice::from_raw_parts(
-                            frame.data,
-                            (frame.pitch as usize) * (frame.height as usize),
-                        )
-                    };
-                    let _ = write_bmp_bgra(&out_path, frame.width, frame.height, frame.pitch, slice);
-                }
-                unsafe { (cap_release)(self.session) };
-            }
-            unsafe {
-                (cap_stop)(self.session);
-            }
+        let out_path = out_dir.join(format!("rmax_snapshot_{}.png", unix_stamp()));
+        if self.cli_capture_snapshot(&out_path, 1920, 1200).is_ok() {
             self.refresh_clips();
         }
     }

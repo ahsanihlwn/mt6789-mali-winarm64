@@ -27,12 +27,42 @@ struct tgsi_token;
  *   [256 .. 271] int4 constants   i0..i15 (stored as float4)
  *   [272 .. 287] bool constants   b0..b15 (stored as float4: 0.0f or 1.0f)
  *   [288]        PS alpha-test params: (ref, func, enable, 0.0f)
+ *   [289]        PS FFP D3DRS_TEXTUREFACTOR (r, g, b, a)
+ *   [290 .. 291] PS FFP stage 0..1 D3DTSS_CONSTANT (r, g, b, a)
  *                VS FFP: [288..291] WVP matrix, [292] viewport (2/w, -2/h, -1, 1)
  */
 #define D3D9_CB_INT_BASE       256
 #define D3D9_CB_BOOL_BASE      272
 #define D3D9_CB_AUX_BASE       288
 #define D3D9_CB_TOTAL_VEC4     296
+#define D3D9_FFP_PS_MAX_STAGES 2
+
+struct d3d9_ffp_vs_key {
+   uint8_t rhw;       /* 0 or 1 */
+   uint8_t has_col0;  /* 0 or 1 */
+   uint8_t has_col1;  /* 0 or 1 */
+   uint8_t tex_mask;  /* bit i = TEXCOORDi present (0..7) */
+};
+
+struct d3d9_ffp_stage_key {
+   uint8_t has_tex;
+   uint8_t color_op;
+   uint8_t color_arg1;
+   uint8_t color_arg2;
+   uint8_t color_arg0;
+   uint8_t alpha_op;
+   uint8_t alpha_arg1;
+   uint8_t alpha_arg2;
+   uint8_t alpha_arg0;
+   uint8_t texcoord_idx; /* 0..7 */
+   uint8_t result_arg;   /* 0=CURRENT, 1=TEMP */
+};
+
+struct d3d9_ffp_ps_key {
+   uint8_t has_col0;
+   uint8_t has_col1;
+   struct d3d9_ffp_stage_key st[D3D9_FFP_PS_MAX_STAGES];
+};
 
 struct d3d9_vs_input_map {
    uint8_t usage;       /* D3DDECLUSAGE_* */
@@ -63,13 +93,10 @@ bool d3d9_translate_shader(const uint32_t *bytecode,
                            struct d3d9_shader_info *out);
 
 /* Built-in Fixed-Function Pipeline fallback shaders. */
-const struct tgsi_token *d3d9_create_ffp_vs(bool rhw,
-                                            bool has_color,
-                                            bool has_tex0,
+const struct tgsi_token *d3d9_create_ffp_vs(const struct d3d9_ffp_vs_key *key,
                                             struct d3d9_shader_info *out);
 
-const struct tgsi_token *d3d9_create_ffp_ps(bool has_tex0,
-                                            bool has_color,
+const struct tgsi_token *d3d9_create_ffp_ps(const struct d3d9_ffp_ps_key *key,
                                             struct d3d9_shader_info *out);
 
 /* Deterministic VS output <-> PS input TGSI_SEMANTIC_GENERIC slot mapping. */

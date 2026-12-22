@@ -199,6 +199,18 @@ _ResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *data)
  * ----------------------------------------------------------------------
  */
 
+static bool
+DxgiTraceEnabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      char buf[8] = {};
+      DWORD n = GetEnvironmentVariableA("MALI_D3D10_TRACE", buf, sizeof(buf));
+      cached = (n == 1 && buf[0] == '1') ? 1 : 0;
+   }
+   return cached != 0;
+}
+
 HRESULT APIENTRY
 _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
 {
@@ -208,6 +220,18 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
    struct Device *device = CastDevice(pPresentData->hDevice);
    Resource *pSrcResource = CastResource(pPresentData->hSurfaceToPresent);
    Resource *pDstResource = pPresentData->hDstResource ? CastResource(pPresentData->hDstResource) : NULL;
+   if (DxgiTraceEnabled()) {
+      fprintf(stderr, "MALI_DXGI_TRACE Present flags=0x%x src=%p(alloc=0x%x prim=%u fmt=%u %ux%u) dst=%p(alloc=0x%x prim=%u)\n",
+              pPresentData->Flags.Value, pSrcResource,
+              pSrcResource ? pSrcResource->runtime_allocation : 0,
+              pSrcResource ? (unsigned)pSrcResource->scanout_primary : 0,
+              pSrcResource ? (unsigned)pSrcResource->Format : 0,
+              (pSrcResource && pSrcResource->resource) ? pSrcResource->resource->width0 : 0,
+              (pSrcResource && pSrcResource->resource) ? pSrcResource->resource->height0 : 0,
+              pDstResource,
+              pDstResource ? pDstResource->runtime_allocation : 0,
+              pDstResource ? (unsigned)pDstResource->scanout_primary : 0);
+   }
    if (pSrcResource && pSrcResource->scanout_primary && pPresentData->Flags.Flip) {
       auto *callbacks = device->pDXGIBaseCallbacks;
       if (!callbacks || !callbacks->pfnPresentCb || !pSrcResource->runtime_allocation ||
@@ -641,6 +665,14 @@ _Blt(DXGI_DDI_ARG_BLT *Blt)
    Resource *source = CastResource(Blt->hSrcResource);
    Resource *destination = CastResource(Blt->hDstResource);
    const auto flags = Blt->Flags;
+   if (DxgiTraceEnabled()) {
+      fprintf(stderr, "MALI_DXGI_TRACE Blt flags=0x%x rot=%u src=%p(alloc=0x%x) dst=%p(alloc=0x%x prim=%u) rect=[%d,%d,%d,%d]\n",
+              flags.Value, (unsigned)Blt->Rotate, source,
+              source ? source->runtime_allocation : 0,
+              destination, destination ? destination->runtime_allocation : 0,
+              destination ? (unsigned)destination->scanout_primary : 0,
+              Blt->DstLeft, Blt->DstTop, Blt->DstRight, Blt->DstBottom);
+   }
    if (!device || !device->pipe || !source || !destination || flags.Reserved ||
        Blt->Rotate < DXGI_DDI_MODE_ROTATION_IDENTITY ||
        Blt->Rotate > DXGI_DDI_MODE_ROTATION_ROTATE270 ||

@@ -4,7 +4,7 @@
 
 #include <stdint.h>
 
-/* Valhall JM AS0 registers from the P13001L r32p1 register map. */
+/* Valhall JM AS0 registers from the MT6789 Mali-G57 MC2 r32p1 register map. */
 #define MALI_AS0_TRANSTAB 0x2400u
 #define MALI_AS0_MEMATTR  0x2408u
 #define MALI_AS0_LOCKADDR 0x2410u

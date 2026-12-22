@@ -91,6 +91,33 @@ static BOOLEAN MaliWddmFindTraceAllocation(MTK_WDDM_LOGICAL_DEVICE *device, HAND
 }
 #endif
 
+static D3DDDIFORMAT
+MaliWddmBgraFormatFromReserved(UINT32 reserved)
+{
+    switch (reserved) {
+    case 28u: /* DXGI_FORMAT_R8G8B8A8_UNORM */
+    case 29u: /* DXGI_FORMAT_R8G8B8A8_UNORM_SRGB */
+        return D3DDDIFMT_A8B8G8R8;
+    case 88u: /* DXGI_FORMAT_B8G8R8X8_UNORM */
+    case 93u: /* DXGI_FORMAT_B8G8R8X8_UNORM_SRGB */
+        return D3DDDIFMT_X8R8G8B8;
+    default:
+        return D3DDDIFMT_A8R8G8B8;
+    }
+}
+
+static BOOLEAN
+MaliWddmValidBgraReserved(UINT32 reserved)
+{
+    return reserved == 0u ||
+           reserved == 28u || /* DXGI_FORMAT_R8G8B8A8_UNORM */
+           reserved == 29u || /* DXGI_FORMAT_R8G8B8A8_UNORM_SRGB */
+           reserved == 87u || /* DXGI_FORMAT_B8G8R8A8_UNORM */
+           reserved == 88u || /* DXGI_FORMAT_B8G8R8X8_UNORM */
+           reserved == 91u || /* DXGI_FORMAT_B8G8R8A8_UNORM_SRGB */
+           reserved == 93u;   /* DXGI_FORMAT_B8G8R8X8_UNORM_SRGB */
+}
+
 static BOOLEAN
 MaliWddmValidBgra(const VOID *data, UINT size)
 {
@@ -98,7 +125,7 @@ MaliWddmValidBgra(const VOID *data, UINT size)
     UINT64 bytes;
 
     if (!surface || size != sizeof(*surface) || surface->Base.Size != size ||
-        (surface->Reserved && surface->Reserved != 28u /* DXGI_FORMAT_R8G8B8A8_UNORM */) ||
+        !MaliWddmValidBgraReserved(surface->Reserved) ||
         !surface->Width || !surface->Height ||
         surface->Width > MALI_WDDM_BGRA_MAX_DIMENSION ||
         surface->Height > MALI_WDDM_BGRA_MAX_DIMENSION ||
@@ -399,7 +426,7 @@ MtkWddmMemoryCreateAllocation(PVOID deviceContext, DXGKARG_CREATEALLOCATION *arg
             const MALI_WDDM_BGRA_ALLOCATION *bgra = info->pPrivateDriverData;
             allocation->Width = bgra->Width;
             allocation->Height = bgra->Height;
-            allocation->Format = (bgra->Reserved == 28u) ? D3DDDIFMT_A8B8G8R8 : D3DDDIFMT_A8R8G8B8;
+            allocation->Format = MaliWddmBgraFormatFromReserved(bgra->Reserved);
             surfacePitch = bgra->RowPitch;
         } else {
             allocation->Width = (UINT)allocation->Bytes;
@@ -727,7 +754,7 @@ MtkWddmMemoryOpenAllocation(PVOID deviceContext, const DXGKARG_OPENALLOCATION *a
             allocation->Width = surface->Width;
             allocation->Height = surface->Height;
             allocation->Pitch = surface->RowPitch;
-            allocation->Format = surface->Reserved == 28u ? D3DDDIFMT_A8B8G8R8 : D3DDDIFMT_A8R8G8B8;
+            allocation->Format = MaliWddmBgraFormatFromReserved(surface->Reserved);
             allocation->Bytes = surface->Base.AllocationSize;
         }
 #ifdef MALI_WDDM_STARTUP_TRACE_ETW_ONLY
@@ -975,7 +1002,7 @@ static NTSTATUS
 MaliWddmBuildPresentRotateBlt(const MTK_WDDM_LOGICAL_DEVICE *device, DXGKARG_PRESENT *args, UINT32 detail)
 {
     MTK_WDDM_DEVICE_EXTENSION *mutAdapter = (MTK_WDDM_DEVICE_EXTENSION *)device->Adapter;
-    const DXGK_PRESENTFLAGS allowedBlt = {.Blt = 1, .Rotate = 1};
+    const DXGK_PRESENTFLAGS allowedBlt = {.Blt = 1, .Rotate = 1, .LinearToSrgb = 1};
     if (!args->Flags.Blt || (args->Flags.Value & ~allowedBlt.Value) != 0) {
         if (mutAdapter)
             mutAdapter->DispDiag.LastPresentDetail = detail | (10u << 8);
@@ -1001,10 +1028,11 @@ MaliWddmBuildPresentRotateBlt(const MTK_WDDM_LOGICAL_DEVICE *device, DXGKARG_PRE
     const MALI_WDDM_OPEN_ALLOCATION *dstOpen =
         MaliWddmCheckOpenAlloc(device, info[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation);
     const UINT64 srcVa = srcOpen ? info[DXGK_PRESENT_SOURCE_INDEX].AllocationVirtualAddress : 0ull;
+    const UINT64 dstVa = dstOpen ? info[DXGK_PRESENT_DESTINATION_INDEX].AllocationVirtualAddress : 0ull;
     if (srcOpen && dstOpen)
         detail |= (1u << 17);
 
-    if (!srcOpen || !dstOpen || !dstOpen->Primary || srcOpen->Allocation == dstOpen->Allocation ||
+    if (!srcOpen || !dstOpen || srcOpen->Allocation == dstOpen->Allocation ||
         !srcOpen->Width || !srcOpen->Height || !srcOpen->Pitch || !srcOpen->Bytes ||
         !dstOpen->Width || !dstOpen->Height || !dstOpen->Pitch || !dstOpen->Bytes ||
         !MaliWddmPrimaryFormat(srcOpen->Format) || !MaliWddmPrimaryFormat(dstOpen->Format) ||
@@ -1015,46 +1043,62 @@ MaliWddmBuildPresentRotateBlt(const MTK_WDDM_LOGICAL_DEVICE *device, DXGKARG_PRE
 
     UINT64 dstPa = 0ull;
     UINT32 dstPaSource = 0u;
-    MALI_WDDM_ALLOCATION *destAlloc = MaliWddmGetPresentAllocation(device, dstOpen);
+    BOOLEAN useDestPa = FALSE;
+    if (dstOpen->Primary) {
+        MALI_WDDM_ALLOCATION *destAlloc = MaliWddmGetPresentAllocation(device, dstOpen);
 #ifdef MALI_WDDM_PRESENT_RESIDENCY
-    BOOLEAN haveDstPa = destAlloc && MaliWddmReadPrimaryResidency(destAlloc, &dstPa) != 0;
-    if (haveDstPa)
-        dstPaSource = 1u;
+        BOOLEAN haveDstPa = destAlloc && MaliWddmReadPrimaryResidency(destAlloc, &dstPa) != 0;
+        if (haveDstPa)
+            dstPaSource = 1u;
 #else
-    BOOLEAN haveDstPa = FALSE;
+        BOOLEAN haveDstPa = FALSE;
 #endif
-    if (!haveDstPa && mutAdapter->Scanout && dstOpen->Primary) {
-        const UINT64 segBase = (UINT64)mutAdapter->DirectSegmentAddress.QuadPart;
-        const MTK_DISP_PRIMARY *cand[2] = {
-            &mutAdapter->Scanout->Present.Current,
-            &mutAdapter->Scanout->Present.Pending
-        };
-        for (UINT ci = 0; ci < 2u && !haveDstPa; ++ci) {
-            const MTK_DISP_PRIMARY *p = cand[ci];
-            if (p->DisplayAddress >= segBase &&
-                p->DisplayAddress - segBase < MALI_WDDM_DIRECT_SEGMENT_BYTES &&
-                p->Width == dstOpen->Width && p->Height == dstOpen->Height &&
-                p->Pitch == dstOpen->Pitch && p->MappedBytes >= dstOpen->Bytes &&
-                p->MappedBytes <= MALI_WDDM_DIRECT_SEGMENT_BYTES - (p->DisplayAddress - segBase)) {
-                dstPa = p->DisplayAddress;
-                haveDstPa = TRUE;
-                dstPaSource = 2u + ci;
+        if (!haveDstPa && mutAdapter->Scanout) {
+            const UINT64 segBase = (UINT64)mutAdapter->DirectSegmentAddress.QuadPart;
+            const MTK_DISP_PRIMARY *cand[2] = {
+                &mutAdapter->Scanout->Present.Current,
+                &mutAdapter->Scanout->Present.Pending
+            };
+            for (UINT ci = 0; ci < 2u && !haveDstPa; ++ci) {
+                const MTK_DISP_PRIMARY *p = cand[ci];
+                if (p->DisplayAddress >= segBase &&
+                    p->DisplayAddress - segBase < MALI_WDDM_DIRECT_SEGMENT_BYTES &&
+                    p->Width == dstOpen->Width && p->Height == dstOpen->Height &&
+                    p->Pitch == dstOpen->Pitch && p->MappedBytes >= dstOpen->Bytes &&
+                    p->MappedBytes <= MALI_WDDM_DIRECT_SEGMENT_BYTES - (p->DisplayAddress - segBase)) {
+                    dstPa = p->DisplayAddress;
+                    haveDstPa = TRUE;
+                    dstPaSource = 2u + ci;
+                }
             }
         }
-    }
-    if (!haveDstPa) {
-        mutAdapter->DispDiag.LastPresentDetail = detail | (13u << 8);
+        if (!haveDstPa) {
+            mutAdapter->DispDiag.LastPresentDetail = detail | (13u << 8);
 #ifdef MALI_WDDM_STARTUP_TRACE_ETW_ONLY
-        if (TraceLoggingProviderEnabled(MaliWddmProvider, 4, 0)) {
-            TraceLoggingWrite(MaliWddmProvider, "PresentRotateBuild",
-                TraceLoggingLevel(4),
-                TraceLoggingUInt32(0u, "DstPaSource"),
-                TraceLoggingUInt32(13u, "RejectStep"),
-                TraceLoggingBoolean(destAlloc != NULL, "HasDestAlloc"),
-                TraceLoggingUInt64(mutAdapter->Scanout ? mutAdapter->Scanout->Present.Current.DisplayAddress : 0ull, "CurrentPa"));
-        }
+            if (TraceLoggingProviderEnabled(MaliWddmProvider, 4, 0)) {
+                TraceLoggingWrite(MaliWddmProvider, "PresentRotateBuild",
+                    TraceLoggingLevel(4),
+                    TraceLoggingUInt32(0u, "DstPaSource"),
+                    TraceLoggingUInt32(13u, "RejectStep"),
+                    TraceLoggingBoolean(destAlloc != NULL, "HasDestAlloc"),
+                    TraceLoggingUInt64(mutAdapter->Scanout ? mutAdapter->Scanout->Present.Current.DisplayAddress : 0ull, "CurrentPa"));
+            }
 #endif
-        return STATUS_INVALID_DEVICE_STATE;
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        useDestPa = TRUE;
+    } else {
+        /* Non-primary destination (e.g. DWM window redirection surface for
+         * windowed DXGI BitBlt / D3D9 Present): blit directly via GPU VA. */
+        if (args->Flags.Rotate) {
+            mutAdapter->DispDiag.LastPresentDetail = detail | (15u << 8);
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (!dstVa) {
+            mutAdapter->DispDiag.LastPresentDetail = detail | (14u << 8);
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        useDestPa = FALSE;
     }
 
     MTK_DISP_COPY_ROTATION rotation = MtkDispCopyIdentity;
@@ -1076,10 +1120,92 @@ MaliWddmBuildPresentRotateBlt(const MTK_WDDM_LOGICAL_DEVICE *device, DXGKARG_PRE
     const MTK_DISP_COPY_SURFACE to = {
         dstOpen->Width, dstOpen->Height, dstOpen->Pitch, dstOpen->Bytes
     };
+
     MALI_PRESENT_COPY_PASS pass = {0};
-    const MALI_PRESENT_PASS_RESULT planResult = MaliPlanPresentCopyPass(
-        &from, &args->SrcRect, &to, &args->DstRect, args->pDstSubRects, args->SubRectCnt,
-        args->MultipassOffset, rotation, PAGE_SIZE, &pass);
+    MALI_PRESENT_PASS_RESULT planResult = MaliPresentPassInvalid;
+    if (useDestPa) {
+        planResult = MaliPlanPresentCopyPass(
+            &from, &args->SrcRect, &to, &args->DstRect, args->pDstSubRects, args->SubRectCnt,
+            args->MultipassOffset, rotation, PAGE_SIZE, &pass);
+    } else {
+        /* Clamp windowed BitBlt source/destination rects cleanly so live window
+         * resize frames or slightly clipped client rects never fail Present. */
+        RECT effSrc = args->SrcRect;
+        RECT effDst = args->DstRect;
+        if (effSrc.left < 0) {
+            effDst.left -= effSrc.left;
+            effSrc.left = 0;
+        }
+        if (effSrc.top < 0) {
+            effDst.top -= effSrc.top;
+            effSrc.top = 0;
+        }
+        if (effDst.left < 0) {
+            effSrc.left -= effDst.left;
+            effDst.left = 0;
+        }
+        if (effDst.top < 0) {
+            effSrc.top -= effDst.top;
+            effDst.top = 0;
+        }
+        if (effSrc.right > (LONG)srcOpen->Width)
+            effSrc.right = (LONG)srcOpen->Width;
+        if (effSrc.bottom > (LONG)srcOpen->Height)
+            effSrc.bottom = (LONG)srcOpen->Height;
+        if (effDst.right > (LONG)dstOpen->Width)
+            effDst.right = (LONG)dstOpen->Width;
+        if (effDst.bottom > (LONG)dstOpen->Height)
+            effDst.bottom = (LONG)dstOpen->Height;
+        const LONG srcW = effSrc.right - effSrc.left;
+        const LONG srcH = effSrc.bottom - effSrc.top;
+        const LONG dstW = effDst.right - effDst.left;
+        const LONG dstH = effDst.bottom - effDst.top;
+        const LONG copyW = (srcW < dstW) ? srcW : dstW;
+        const LONG copyH = (srcH < dstH) ? srcH : dstH;
+        if (copyW <= 0 || copyH <= 0) {
+            mutAdapter->DispDiag.LastPresentDetail = detail | (16u << 8);
+            return STATUS_INVALID_PARAMETER;
+        }
+        effSrc.right = effSrc.left + copyW;
+        effSrc.bottom = effSrc.top + copyH;
+        effDst.right = effDst.left + copyW;
+        effDst.bottom = effDst.top + copyH;
+
+        if (args->SubRectCnt && args->pDstSubRects) {
+            RECT clipped[MALI_PRESENT_MAX_RECTS];
+            UINT32 clippedCnt = 0u;
+            UINT32 cursor = args->MultipassOffset;
+            while (cursor < args->SubRectCnt && clippedCnt < MALI_PRESENT_MAX_RECTS) {
+                RECT r = args->pDstSubRects[cursor++];
+                if (r.left < effDst.left) r.left = effDst.left;
+                if (r.top < effDst.top) r.top = effDst.top;
+                if (r.right > effDst.right) r.right = effDst.right;
+                if (r.bottom > effDst.bottom) r.bottom = effDst.bottom;
+                if (r.right > r.left && r.bottom > r.top)
+                    clipped[clippedCnt++] = r;
+            }
+            if (clippedCnt > 0u) {
+                planResult = MaliPlanPresentCopyPass(
+                    &from, &effSrc, &to, &effDst, clipped, clippedCnt,
+                    0u, MtkDispCopyIdentity, PAGE_SIZE, &pass);
+                if (planResult == MaliPresentPassComplete && cursor < args->SubRectCnt) {
+                    planResult = MaliPresentPassMore;
+                    pass.NextRect = cursor;
+                }
+            } else {
+                /* All dirty rects in this slice lay outside the clamped client rect;
+                 * fall back to copying the valid client area so presentation stays fresh. */
+                planResult = MaliPlanPresentCopyPass(
+                    &from, &effSrc, &to, &effDst, NULL, 0u,
+                    0u, MtkDispCopyIdentity, PAGE_SIZE, &pass);
+            }
+        } else {
+            planResult = MaliPlanPresentCopyPass(
+                &from, &effSrc, &to, &effDst, NULL, 0u,
+                0u, MtkDispCopyIdentity, PAGE_SIZE, &pass);
+        }
+    }
+
     if (planResult == MaliPresentPassNoSpace)
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
     if (planResult == MaliPresentPassInvalid || !pass.Count) {
@@ -1089,10 +1215,11 @@ MaliWddmBuildPresentRotateBlt(const MTK_WDDM_LOGICAL_DEVICE *device, DXGKARG_PRE
 
     MALI_WDDM_PRESENT_PACKET packet = {0};
     packet.Signature = MALI_PRESENT_PACKET_SIGNATURE;
-    packet.Flags = MALI_PRESENT_PACKET_FLAG_DEST_PA;
+    packet.Flags = useDestPa ? MALI_PRESENT_PACKET_FLAG_DEST_PA : 0u;
     packet.SourceVa = srcVa;
     packet.SourceBytes = srcOpen->Bytes;
-    packet.DestPa = dstPa;
+    packet.DestVa = useDestPa ? 0ull : dstVa;
+    packet.DestPa = useDestPa ? dstPa : 0ull;
     packet.DestBytes = dstOpen->Bytes;
     packet.Pass = pass;
 
@@ -1112,7 +1239,7 @@ MaliWddmBuildPresentRotateBlt(const MTK_WDDM_LOGICAL_DEVICE *device, DXGKARG_PRE
             TraceLoggingUInt32(dstPaSource, "DstPaSource"),
             TraceLoggingUInt32(0u, "RejectStep"),
             TraceLoggingUInt64(srcVa, "SrcVa"),
-            TraceLoggingUInt64(dstPa, "DstPa"),
+            TraceLoggingUInt64(useDestPa ? dstPa : dstVa, "DstPa"),
             TraceLoggingUInt32((UINT32)rotation, "Rotation"),
             TraceLoggingUInt32(pass.Count, "PlanCount"));
     }

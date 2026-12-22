@@ -404,12 +404,14 @@ enum {
 #define MALI_CAP_SRC_VA          0x00200000ull
 #define MALI_CAP_DST_VA          0x00C00000ull
 
-/* Valhall compute descriptor layout (matches PresentCopyJob.c) */
+/* Valhall compute descriptor layout (matches PresentCopyJob.c;
+ * 0x300..0x800 gives 1280 B = 160 instructions for bilinear / NV12 shaders). */
 #define MALI_CAP_WORKGROUP_X     32u
 #define MALI_CAP_WORKGROUP_OFF   0x100u
 #define MALI_CAP_PROGRAM_OFF     0x200u
 #define MALI_CAP_SHADER_OFF      0x300u
-#define MALI_CAP_THREAD_DATA_OFF 0x500u
+#define MALI_CAP_THREAD_DATA_OFF 0x800u
+#define MALI_CAP_CONTROL_BYTES   0x900u
 
 static __inline UINT64 *MaliCapPage(const MALI_CAPTURE_STATE *State, UINT Page)
 {
@@ -578,7 +580,7 @@ static BOOLEAN MaliCapPrepareRotatedScaleChain(VOID *Control, UINT32 ControlByte
     _Static_assert(MALI_CAP_SHADER_OFF + sizeof(rotScaleShader) <= MALI_CAP_THREAD_DATA_OFF,
                    "Rotated capture shader exceeds control page thread-data boundary");
 
-    if (!Control || ((UINT_PTR)Control & 3u) || ControlBytes < MALI_PRESENT_JOB_SHARED_BYTES ||
+    if (!Control || ((UINT_PTR)Control & 3u) || ControlBytes < MALI_CAP_CONTROL_BYTES ||
         (ControlVa & 127u) || !PhysWidth || !PhysHeight ||
         PhysPitch < PhysWidth * 4u || (PhysPitch & 3u) || PhysPitch > 0x7fffffffu ||
         (UINT64)PhysPitch * PhysHeight > SourceBytes)
@@ -621,11 +623,20 @@ static BOOLEAN MaliCapPrepareRotatedScaleChain(VOID *Control, UINT32 ControlByte
         return FALSE;
     }
 
-    /* Validate exact signed 32-bit extrema of sx*colStep + sy*rowStep */
-    const UINT64 maxSx = ((UINT64)(plan.VpW - 1u) * plan.StepX) >> 16;
-    const UINT64 maxSy = ((UINT64)(plan.VpH - 1u) * plan.StepY) >> 16;
-    if (maxSx >= logW || maxSy >= logH)
-        return FALSE;
+    /* Center-align bilinear tap offset when downscaling; exact 0 at 1:1 native. */
+    UINT32 offX = (plan.StepX > 0x10000u) ? ((plan.StepX - 0x10000u) >> 1) : 0u;
+    UINT32 offY = (plan.StepY > 0x10000u) ? ((plan.StepY - 0x10000u) >> 1) : 0u;
+    if ((((UINT64)(plan.VpW - 1u) * plan.StepX + offX) >> 16) >= logW ||
+        ((UINT64)(plan.VpW - 1u) * plan.StepX + offX) > 0x7FFFFFFFull)
+        offX = 0u;
+    if ((((UINT64)(plan.VpH - 1u) * plan.StepY + offY) >> 16) >= logH ||
+        ((UINT64)(plan.VpH - 1u) * plan.StepY + offY) > 0x7FFFFFFFull)
+        offY = 0u;
+
+    /* Validate exact signed 32-bit extrema across full [0, logW-1] x [0, logH-1]
+     * since the 2x2 bilinear filter clamps neighbor taps to (logW-1, logH-1). */
+    const UINT64 maxSx = (UINT64)(logW - 1u);
+    const UINT64 maxSy = (UINT64)(logH - 1u);
     const INT64 dx = (INT64)colStep * (INT64)maxSx;
     const INT64 dy = (INT64)rowStep * (INT64)maxSy;
     const INT64 first = (dx < 0 ? dx : 0) + (dy < 0 ? dy : 0);
@@ -636,7 +647,7 @@ static BOOLEAN MaliCapPrepareRotatedScaleChain(VOID *Control, UINT32 ControlByte
         return FALSE;
 
     UINT32 *words = (UINT32 *)Control;
-    for (UINT32 i = 0; i < MALI_PRESENT_JOB_SHARED_BYTES / sizeof(*words); ++i)
+    for (UINT32 i = 0; i < MALI_CAP_CONTROL_BYTES / sizeof(*words); ++i)
         words[i] = 0u;
 
     UINT32 *program = words + MALI_CAP_PROGRAM_OFF / sizeof(*program);
@@ -665,6 +676,17 @@ static BOOLEAN MaliCapPrepareRotatedScaleChain(VOID *Control, UINT32 ControlByte
     words[18] = (UINT32)colStep;                        /* u9.w0 */
     words[19] = (UINT32)rowStep;                        /* u9.w1 */
     words[20] = 0xFF000000u;                            /* u10.w0: BorderColor */
+    words[21] = 0x00FF00FFu;                            /* u10.w1: RB/GA mask */
+    words[22] = logW - 1u;                              /* u11.w0: maxX clamp */
+    words[23] = logH - 1u;                              /* u11.w1: maxY clamp */
+    words[24] = offX;                                   /* u12.w0: 16.16 center offset X */
+    words[25] = offY;                                   /* u12.w1: 16.16 center offset Y */
+    words[26] = 0xFF00FF00u;                            /* u13.w0: GA output mask */
+    words[27] = 256u;                                   /* u13.w1: 256 - w base */
+    words[28] = 0x000000FFu;                            /* u14.w0: 8-bit weight mask */
+    words[29] = 0x08080808u;                            /* u14.w1: shift-by-8 constant */
+    words[30] = 1u;                                     /* u15.w0: +1 neighbor step */
+    words[31] = 0u;                                     /* u15.w1: reserved */
 
     UINT32 *workgroup = words + MALI_CAP_WORKGROUP_OFF / sizeof(*workgroup);
     workgroup[1] = MALI_CAP_WORKGROUP_X - 1u;
@@ -678,7 +700,7 @@ static BOOLEAN MaliCapPrepareRotatedScaleChain(VOID *Control, UINT32 ControlByte
     job[10] = groups;
     job[11] = plan.DstHeight;
     job[12] = 1u;
-    job[17] = 11u; /* 11 x 64-bit FAU slots (u0..u10) */
+    job[17] = 16u; /* 16 x 64-bit FAU slots (u0..u15) */
     MaliCapPutAddr(job + 26, ControlVa + MALI_CAP_PROGRAM_OFF);
     MaliCapPutAddr(job + 28, ControlVa + MALI_CAP_WORKGROUP_OFF);
     MaliCapPutAddr(job + 30, ControlVa);
@@ -1405,6 +1427,12 @@ VOID MaliCaptureCompleteJob(MALI_CAPTURE_STATE *State, UINT32 SlotIndex, BOOLEAN
         KeMemoryBarrier();
         InterlockedIncrement((volatile LONG *)&hdr->WriteIndex);
 
+        if (State->FrameEvent)
+            KeSetEvent(State->FrameEvent, IO_NO_INCREMENT, FALSE);
+    } else if (!HardwareSucceeded) {
+        /* Stop session on hardware fault so a failed capture shader can never
+         * re-trigger consecutive TDRs or bugcheck the display stack. */
+        InterlockedExchange(&State->StopRequested, 1);
         if (State->FrameEvent)
             KeSetEvent(State->FrameEvent, IO_NO_INCREMENT, FALSE);
     }

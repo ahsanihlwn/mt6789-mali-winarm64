@@ -845,6 +845,92 @@ emit_compare(struct d3d9_tx *tx, unsigned cmp_op, struct ureg_dst out,
 }
 
 static void
+emit_alpha_test_kill(struct ureg_program *ureg, struct ureg_src color0_src)
+{
+   /* Optional runtime D3DRS_ALPHATESTENABLE driven by cb0[D3D9_CB_AUX_BASE]:
+    *   x = alpha_ref (0..1), y = alpha_func (1..8 D3DCMPFUNC), z = enable (0/1). */
+   struct ureg_src at = ureg_src_dimension(
+      ureg_src_register(TGSI_FILE_CONSTANT, D3D9_CB_AUX_BASE), 0);
+   unsigned lbl_end = 0;
+   ureg_IF(ureg, ureg_scalar(at, TGSI_SWIZZLE_Z), &lbl_end);
+   {
+      struct ureg_dst pass = ureg_DECL_temporary(ureg);
+      struct ureg_dst cmp = ureg_DECL_temporary(ureg);
+      struct ureg_src a = ureg_scalar(color0_src, TGSI_SWIZZLE_W);
+      struct ureg_src ref = ureg_scalar(at, TGSI_SWIZZLE_X);
+      struct ureg_src fn = ureg_scalar(at, TGSI_SWIZZLE_Y);
+
+      /* Default pass = 1 (ALWAYS=8); override for 1..7 */
+      ureg_MOV(ureg, pass, ureg_imm1f(ureg, 1.0f));
+
+      /* 1: NEVER */
+      unsigned l = 0;
+      ureg_SEQ(ureg, cmp, fn, ureg_imm1f(ureg, 1.0f));
+      ureg_IF(ureg, ureg_scalar(ureg_src(cmp), TGSI_SWIZZLE_X), &l);
+      ureg_MOV(ureg, pass, ureg_imm1f(ureg, 0.0f));
+      ureg_fixup_label(ureg, l, ureg_get_instruction_number(ureg));
+      ureg_ENDIF(ureg);
+
+      /* 2: LESS */
+      l = 0;
+      ureg_SEQ(ureg, cmp, fn, ureg_imm1f(ureg, 2.0f));
+      ureg_IF(ureg, ureg_scalar(ureg_src(cmp), TGSI_SWIZZLE_X), &l);
+      ureg_SLT(ureg, pass, a, ref);
+      ureg_fixup_label(ureg, l, ureg_get_instruction_number(ureg));
+      ureg_ENDIF(ureg);
+
+      /* 3: EQUAL */
+      l = 0;
+      ureg_SEQ(ureg, cmp, fn, ureg_imm1f(ureg, 3.0f));
+      ureg_IF(ureg, ureg_scalar(ureg_src(cmp), TGSI_SWIZZLE_X), &l);
+      ureg_SEQ(ureg, pass, a, ref);
+      ureg_fixup_label(ureg, l, ureg_get_instruction_number(ureg));
+      ureg_ENDIF(ureg);
+
+      /* 4: LESSEQUAL */
+      l = 0;
+      ureg_SEQ(ureg, cmp, fn, ureg_imm1f(ureg, 4.0f));
+      ureg_IF(ureg, ureg_scalar(ureg_src(cmp), TGSI_SWIZZLE_X), &l);
+      ureg_SLE(ureg, pass, a, ref);
+      ureg_fixup_label(ureg, l, ureg_get_instruction_number(ureg));
+      ureg_ENDIF(ureg);
+
+      /* 5: GREATER */
+      l = 0;
+      ureg_SEQ(ureg, cmp, fn, ureg_imm1f(ureg, 5.0f));
+      ureg_IF(ureg, ureg_scalar(ureg_src(cmp), TGSI_SWIZZLE_X), &l);
+      ureg_SGT(ureg, pass, a, ref);
+      ureg_fixup_label(ureg, l, ureg_get_instruction_number(ureg));
+      ureg_ENDIF(ureg);
+
+      /* 6: NOTEQUAL */
+      l = 0;
+      ureg_SEQ(ureg, cmp, fn, ureg_imm1f(ureg, 6.0f));
+      ureg_IF(ureg, ureg_scalar(ureg_src(cmp), TGSI_SWIZZLE_X), &l);
+      ureg_SNE(ureg, pass, a, ref);
+      ureg_fixup_label(ureg, l, ureg_get_instruction_number(ureg));
+      ureg_ENDIF(ureg);
+
+      /* 7: GREATEREQUAL */
+      l = 0;
+      ureg_SEQ(ureg, cmp, fn, ureg_imm1f(ureg, 7.0f));
+      ureg_IF(ureg, ureg_scalar(ureg_src(cmp), TGSI_SWIZZLE_X), &l);
+      ureg_SGE(ureg, pass, a, ref);
+      ureg_fixup_label(ureg, l, ureg_get_instruction_number(ureg));
+      ureg_ENDIF(ureg);
+
+      /* KILL_IF if pass < 0.5 */
+      ureg_ADD(ureg, cmp, ureg_scalar(ureg_src(pass), TGSI_SWIZZLE_X),
+               ureg_imm1f(ureg, -0.5f));
+      ureg_KILL_IF(ureg, ureg_scalar(ureg_src(cmp), TGSI_SWIZZLE_X));
+      ureg_release_temporary(ureg, cmp);
+      ureg_release_temporary(ureg, pass);
+   }
+   ureg_fixup_label(ureg, lbl_end, ureg_get_instruction_number(ureg));
+   ureg_ENDIF(ureg);
+}
+
+static void
 emit_ps_epilogue(struct d3d9_tx *tx)
 {
    if (tx->major == 1 && !tx->r_color0_written && tx->r_decl[0]) {
@@ -854,87 +940,8 @@ emit_ps_epilogue(struct d3d9_tx *tx)
    if (!tx->o_color_decl[0])
       return;
 
-   /* Optional runtime D3DRS_ALPHATESTENABLE driven by cb0[D3D9_CB_AUX_BASE]:
-    *   x = alpha_ref (0..1), y = alpha_func (1..8 D3DCMPFUNC), z = enable (0/1). */
-   struct ureg_src at = cb0_src(tx, D3D9_CB_AUX_BASE);
-   unsigned lbl_end = 0;
-   ureg_IF(tx->ureg, ureg_scalar(at, TGSI_SWIZZLE_Z), &lbl_end);
-   {
-      struct ureg_dst pass = ureg_DECL_temporary(tx->ureg);
-      struct ureg_dst cmp = ureg_DECL_temporary(tx->ureg);
-      struct ureg_src a = ureg_scalar(ureg_src(tx->r_color0), TGSI_SWIZZLE_W);
-      struct ureg_src ref = ureg_scalar(at, TGSI_SWIZZLE_X);
-      struct ureg_src fn = ureg_scalar(at, TGSI_SWIZZLE_Y);
-
-      /* Default pass = 1 (ALWAYS=8); override for 1..7 */
-      ureg_MOV(tx->ureg, pass, ureg_imm1f(tx->ureg, 1.0f));
-
-      /* 1: NEVER */
-      unsigned l = 0;
-      ureg_SEQ(tx->ureg, cmp, fn, ureg_imm1f(tx->ureg, 1.0f));
-      ureg_IF(tx->ureg, ureg_scalar(ureg_src(cmp), TGSI_SWIZZLE_X), &l);
-      ureg_MOV(tx->ureg, pass, ureg_imm1f(tx->ureg, 0.0f));
-      ureg_fixup_label(tx->ureg, l, ureg_get_instruction_number(tx->ureg));
-      ureg_ENDIF(tx->ureg);
-
-      /* 2: LESS */
-      l = 0;
-      ureg_SEQ(tx->ureg, cmp, fn, ureg_imm1f(tx->ureg, 2.0f));
-      ureg_IF(tx->ureg, ureg_scalar(ureg_src(cmp), TGSI_SWIZZLE_X), &l);
-      ureg_SLT(tx->ureg, pass, a, ref);
-      ureg_fixup_label(tx->ureg, l, ureg_get_instruction_number(tx->ureg));
-      ureg_ENDIF(tx->ureg);
-
-      /* 3: EQUAL */
-      l = 0;
-      ureg_SEQ(tx->ureg, cmp, fn, ureg_imm1f(tx->ureg, 3.0f));
-      ureg_IF(tx->ureg, ureg_scalar(ureg_src(cmp), TGSI_SWIZZLE_X), &l);
-      ureg_SEQ(tx->ureg, pass, a, ref);
-      ureg_fixup_label(tx->ureg, l, ureg_get_instruction_number(tx->ureg));
-      ureg_ENDIF(tx->ureg);
-
-      /* 4: LESSEQUAL */
-      l = 0;
-      ureg_SEQ(tx->ureg, cmp, fn, ureg_imm1f(tx->ureg, 4.0f));
-      ureg_IF(tx->ureg, ureg_scalar(ureg_src(cmp), TGSI_SWIZZLE_X), &l);
-      ureg_SLE(tx->ureg, pass, a, ref);
-      ureg_fixup_label(tx->ureg, l, ureg_get_instruction_number(tx->ureg));
-      ureg_ENDIF(tx->ureg);
-
-      /* 5: GREATER */
-      l = 0;
-      ureg_SEQ(tx->ureg, cmp, fn, ureg_imm1f(tx->ureg, 5.0f));
-      ureg_IF(tx->ureg, ureg_scalar(ureg_src(cmp), TGSI_SWIZZLE_X), &l);
-      ureg_SGT(tx->ureg, pass, a, ref);
-      ureg_fixup_label(tx->ureg, l, ureg_get_instruction_number(tx->ureg));
-      ureg_ENDIF(tx->ureg);
-
-      /* 6: NOTEQUAL */
-      l = 0;
-      ureg_SEQ(tx->ureg, cmp, fn, ureg_imm1f(tx->ureg, 6.0f));
-      ureg_IF(tx->ureg, ureg_scalar(ureg_src(cmp), TGSI_SWIZZLE_X), &l);
-      ureg_SNE(tx->ureg, pass, a, ref);
-      ureg_fixup_label(tx->ureg, l, ureg_get_instruction_number(tx->ureg));
-      ureg_ENDIF(tx->ureg);
-
-      /* 7: GREATEREQUAL */
-      l = 0;
-      ureg_SEQ(tx->ureg, cmp, fn, ureg_imm1f(tx->ureg, 7.0f));
-      ureg_IF(tx->ureg, ureg_scalar(ureg_src(cmp), TGSI_SWIZZLE_X), &l);
-      ureg_SGE(tx->ureg, pass, a, ref);
-      ureg_fixup_label(tx->ureg, l, ureg_get_instruction_number(tx->ureg));
-      ureg_ENDIF(tx->ureg);
-
-      /* KILL_IF if pass < 0.5 */
-      ureg_ADD(tx->ureg, cmp, ureg_scalar(ureg_src(pass), TGSI_SWIZZLE_X),
-               ureg_imm1f(tx->ureg, -0.5f));
-      ureg_KILL_IF(tx->ureg, ureg_scalar(ureg_src(cmp), TGSI_SWIZZLE_X));
-      ureg_release_temporary(tx->ureg, cmp);
-      ureg_release_temporary(tx->ureg, pass);
-   }
-   ureg_fixup_label(tx->ureg, lbl_end, ureg_get_instruction_number(tx->ureg));
-   ureg_ENDIF(tx->ureg);
-
+   ensure_cb0(tx);
+   emit_alpha_test_kill(tx->ureg, ureg_src(tx->r_color0));
    ureg_MOV(tx->ureg, tx->o_color[0], ureg_src(tx->r_color0));
 }
 
@@ -1508,12 +1515,50 @@ d3d9_translate_shader(const uint32_t *bytecode,
    return out->tokens != NULL;
 }
 
+/* D3D9 FFP TextureOp and TextureArg constants (matching d3d9types.h) */
+#define D3D9_TOP_DISABLE                   1
+#define D3D9_TOP_SELECTARG1                2
+#define D3D9_TOP_SELECTARG2                3
+#define D3D9_TOP_MODULATE                  4
+#define D3D9_TOP_MODULATE2X                5
+#define D3D9_TOP_MODULATE4X                6
+#define D3D9_TOP_ADD                       7
+#define D3D9_TOP_ADDSIGNED                 8
+#define D3D9_TOP_ADDSIGNED2X               9
+#define D3D9_TOP_SUBTRACT                  10
+#define D3D9_TOP_ADDSMOOTH                 11
+#define D3D9_TOP_BLENDDIFFUSEALPHA         12
+#define D3D9_TOP_BLENDTEXTUREALPHA         13
+#define D3D9_TOP_BLENDFACTORALPHA          14
+#define D3D9_TOP_BLENDTEXTUREALPHAPM       15
+#define D3D9_TOP_BLENDCURRENTALPHA         16
+#define D3D9_TOP_PREMODULATE               17
+#define D3D9_TOP_MODULATEALPHA_ADDCOLOR    18
+#define D3D9_TOP_MODULATECOLOR_ADDALPHA    19
+#define D3D9_TOP_MODULATEINVALPHA_ADDCOLOR 20
+#define D3D9_TOP_MODULATEINVCOLOR_ADDALPHA 21
+#define D3D9_TOP_DOTPRODUCT3               24
+#define D3D9_TOP_MULTIPLYADD               25
+#define D3D9_TOP_LERP                      26
+
+#define D3D9_TA_SELECTMASK                 0x0Fu
+#define D3D9_TA_DIFFUSE                    0u
+#define D3D9_TA_CURRENT                    1u
+#define D3D9_TA_TEXTURE                    2u
+#define D3D9_TA_TFACTOR                    3u
+#define D3D9_TA_SPECULAR                   4u
+#define D3D9_TA_TEMP                       5u
+#define D3D9_TA_CONSTANT                   6u
+#define D3D9_TA_COMPLEMENT                 0x10u
+#define D3D9_TA_ALPHAREPLICATE             0x20u
+
 const struct tgsi_token *
-d3d9_create_ffp_vs(bool rhw,
-                   bool has_color,
-                   bool has_tex0,
+d3d9_create_ffp_vs(const struct d3d9_ffp_vs_key *key,
                    struct d3d9_shader_info *out)
 {
+   if (!key || !out)
+      return NULL;
+
    memset(out, 0, sizeof(*out));
    out->is_ps = false;
    out->major_ver = 3;
@@ -1526,15 +1571,15 @@ d3d9_create_ffp_vs(bool rhw,
 
    unsigned slot = 0;
    struct ureg_src in_pos = ureg_DECL_vs_input(ureg, slot);
-   out->vs_inputs[slot].usage = rhw ? D3D9_USAGE_POSITIONT : D3D9_USAGE_POSITION;
+   out->vs_inputs[slot].usage = key->rhw ? D3D9_USAGE_POSITIONT : D3D9_USAGE_POSITION;
    out->vs_inputs[slot].usage_index = 0;
    out->vs_inputs[slot].reg_index = 0;
    out->vs_inputs[slot].tgsi_slot = (uint8_t)slot;
    slot++;
 
-   struct ureg_src in_col = ureg_imm4f(ureg, 1.0f, 1.0f, 1.0f, 1.0f);
-   if (has_color) {
-      in_col = ureg_DECL_vs_input(ureg, slot);
+   struct ureg_src in_col0 = ureg_imm4f(ureg, 1.0f, 1.0f, 1.0f, 1.0f);
+   if (key->has_col0) {
+      in_col0 = ureg_DECL_vs_input(ureg, slot);
       out->vs_inputs[slot].usage = D3D9_USAGE_COLOR;
       out->vs_inputs[slot].usage_index = 0;
       out->vs_inputs[slot].reg_index = 1;
@@ -1542,24 +1587,36 @@ d3d9_create_ffp_vs(bool rhw,
       slot++;
    }
 
-   struct ureg_src in_tex = ureg_imm4f(ureg, 0.0f, 0.0f, 0.0f, 1.0f);
-   if (has_tex0) {
-      in_tex = ureg_DECL_vs_input(ureg, slot);
-      out->vs_inputs[slot].usage = D3D9_USAGE_TEXCOORD;
-      out->vs_inputs[slot].usage_index = 0;
+   struct ureg_src in_col1 = ureg_imm4f(ureg, 0.0f, 0.0f, 0.0f, 1.0f);
+   if (key->has_col1) {
+      in_col1 = ureg_DECL_vs_input(ureg, slot);
+      out->vs_inputs[slot].usage = D3D9_USAGE_COLOR;
+      out->vs_inputs[slot].usage_index = 1;
       out->vs_inputs[slot].reg_index = 2;
       out->vs_inputs[slot].tgsi_slot = (uint8_t)slot;
       slot++;
    }
+
+   struct ureg_src in_tex[8];
+   for (unsigned t = 0; t < 8; ++t) {
+      if (key->tex_mask & (1u << t)) {
+         in_tex[t] = ureg_DECL_vs_input(ureg, slot);
+         out->vs_inputs[slot].usage = D3D9_USAGE_TEXCOORD;
+         out->vs_inputs[slot].usage_index = (uint8_t)t;
+         out->vs_inputs[slot].reg_index = (uint8_t)(3 + t);
+         out->vs_inputs[slot].tgsi_slot = (uint8_t)slot;
+         slot++;
+      } else {
+         in_tex[t] = ureg_imm4f(ureg, 0.0f, 0.0f, 0.0f, 1.0f);
+      }
+   }
    out->num_inputs = slot;
 
    struct ureg_dst out_pos = ureg_DECL_output(ureg, TGSI_SEMANTIC_POSITION, 0);
-   struct ureg_dst out_col = ureg_DECL_output(ureg, TGSI_SEMANTIC_GENERIC,
-                                              d3d9_semantic_to_generic(D3D9_USAGE_COLOR, 0));
-   struct ureg_dst out_tex = ureg_DECL_output(ureg, TGSI_SEMANTIC_GENERIC,
-                                              d3d9_semantic_to_generic(D3D9_USAGE_TEXCOORD, 0));
+   struct ureg_dst out_col0 = ureg_DECL_output(ureg, TGSI_SEMANTIC_GENERIC,
+                                               d3d9_semantic_to_generic(D3D9_USAGE_COLOR, 0));
 
-   if (rhw) {
+   if (key->rhw) {
       /* Convert screen-space (x, y, z, rhw) -> NDC via cb0[292] = (2/W, -2/H, -1 - 2*X/W, 1 + 2*Y/H) */
       struct ureg_src vp = ureg_src_dimension(ureg_src_register(TGSI_FILE_CONSTANT, D3D9_CB_AUX_BASE + 4), 0);
       struct ureg_dst p = ureg_DECL_temporary(ureg);
@@ -1578,9 +1635,8 @@ d3d9_create_ffp_vs(bool rhw,
    } else {
       /* Transform position by WVP matrix stored in cb0[288..291] (column vectors) */
       struct ureg_dst p = ureg_DECL_temporary(ureg);
-      struct ureg_src pos1 = in_pos;
       struct ureg_dst p4 = ureg_DECL_temporary(ureg);
-      ureg_MOV(ureg, ureg_writemask(p4, TGSI_WRITEMASK_XYZ), pos1);
+      ureg_MOV(ureg, ureg_writemask(p4, TGSI_WRITEMASK_XYZ), in_pos);
       ureg_MOV(ureg, ureg_writemask(p4, TGSI_WRITEMASK_W), ureg_imm1f(ureg, 1.0f));
       for (unsigned row = 0; row < 4; ++row) {
          struct ureg_src m = ureg_src_dimension(
@@ -1592,8 +1648,19 @@ d3d9_create_ffp_vs(bool rhw,
       ureg_release_temporary(ureg, p);
    }
 
-   ureg_MOV(ureg, out_col, in_col);
-   ureg_MOV(ureg, out_tex, in_tex);
+   ureg_MOV(ureg, out_col0, in_col0);
+   if (key->has_col1) {
+      struct ureg_dst out_col1 = ureg_DECL_output(ureg, TGSI_SEMANTIC_GENERIC,
+                                                  d3d9_semantic_to_generic(D3D9_USAGE_COLOR, 1));
+      ureg_MOV(ureg, out_col1, in_col1);
+   }
+   for (unsigned t = 0; t < 8; ++t) {
+      if ((key->tex_mask & (1u << t)) || (t == 0 && key->tex_mask == 0)) {
+         struct ureg_dst out_tex = ureg_DECL_output(ureg, TGSI_SEMANTIC_GENERIC,
+                                                    d3d9_semantic_to_generic(D3D9_USAGE_TEXCOORD, t));
+         ureg_MOV(ureg, out_tex, in_tex[t]);
+      }
+   }
    ureg_END(ureg);
 
    out->tokens = ureg_get_tokens(ureg, &out->num_tokens);
@@ -1601,11 +1668,169 @@ d3d9_create_ffp_vs(bool rhw,
    return out->tokens;
 }
 
+static bool
+ffp_op_uses_tex(uint8_t op, uint8_t a1, uint8_t a2, uint8_t a0)
+{
+   if (op == D3D9_TOP_DISABLE)
+      return false;
+   if (op == D3D9_TOP_BLENDTEXTUREALPHA || op == D3D9_TOP_BLENDTEXTUREALPHAPM)
+      return true;
+   if ((a1 & D3D9_TA_SELECTMASK) == D3D9_TA_TEXTURE)
+      return true;
+   if (op != D3D9_TOP_SELECTARG1 && (a2 & D3D9_TA_SELECTMASK) == D3D9_TA_TEXTURE)
+      return true;
+   if ((op == D3D9_TOP_MULTIPLYADD || op == D3D9_TOP_LERP) &&
+       (a0 & D3D9_TA_SELECTMASK) == D3D9_TA_TEXTURE)
+      return true;
+   return false;
+}
+
+static void
+ffp_load_arg(struct ureg_program *ureg,
+             struct ureg_dst dst,
+             uint8_t arg,
+             struct ureg_src diffuse,
+             struct ureg_src current,
+             struct ureg_src tex,
+             struct ureg_src tfactor,
+             struct ureg_src specular,
+             struct ureg_src temp_reg,
+             struct ureg_src stage_const)
+{
+   struct ureg_src v;
+   switch (arg & D3D9_TA_SELECTMASK) {
+   case D3D9_TA_DIFFUSE:  v = diffuse; break;
+   case D3D9_TA_CURRENT:  v = current; break;
+   case D3D9_TA_TEXTURE:  v = tex; break;
+   case D3D9_TA_TFACTOR:  v = tfactor; break;
+   case D3D9_TA_SPECULAR: v = specular; break;
+   case D3D9_TA_TEMP:     v = temp_reg; break;
+   case D3D9_TA_CONSTANT: v = stage_const; break;
+   default:               v = current; break;
+   }
+   if (arg & D3D9_TA_ALPHAREPLICATE)
+      v = ureg_scalar(v, TGSI_SWIZZLE_W);
+   if (arg & D3D9_TA_COMPLEMENT)
+      ureg_ADD(ureg, dst, ureg_imm1f(ureg, 1.0f), ureg_negate(v));
+   else
+      ureg_MOV(ureg, dst, v);
+}
+
+static void
+ffp_emit_op(struct ureg_program *ureg,
+            struct ureg_dst dst,
+            unsigned mask,
+            uint8_t op,
+            struct ureg_src a1,
+            struct ureg_src a2,
+            struct ureg_src a0,
+            struct ureg_src diffuse,
+            struct ureg_src current,
+            struct ureg_src tex,
+            struct ureg_src tfactor)
+{
+   struct ureg_dst d = ureg_writemask(dst, mask);
+   struct ureg_dst d_sat = ureg_saturate(d);
+   struct ureg_dst t = ureg_DECL_temporary(ureg);
+   switch (op) {
+   case D3D9_TOP_SELECTARG1:
+      ureg_MOV(ureg, d, a1);
+      break;
+   case D3D9_TOP_SELECTARG2:
+      ureg_MOV(ureg, d, a2);
+      break;
+   case D3D9_TOP_MODULATE:
+      ureg_MUL(ureg, d, a1, a2);
+      break;
+   case D3D9_TOP_MODULATE2X:
+      ureg_MUL(ureg, t, a1, a2);
+      ureg_MUL(ureg, d_sat, ureg_src(t), ureg_imm1f(ureg, 2.0f));
+      break;
+   case D3D9_TOP_MODULATE4X:
+      ureg_MUL(ureg, t, a1, a2);
+      ureg_MUL(ureg, d_sat, ureg_src(t), ureg_imm1f(ureg, 4.0f));
+      break;
+   case D3D9_TOP_ADD:
+      ureg_ADD(ureg, d_sat, a1, a2);
+      break;
+   case D3D9_TOP_ADDSIGNED:
+      ureg_ADD(ureg, t, a1, a2);
+      ureg_ADD(ureg, d_sat, ureg_src(t), ureg_imm1f(ureg, -0.5f));
+      break;
+   case D3D9_TOP_ADDSIGNED2X:
+      ureg_ADD(ureg, t, a1, a2);
+      ureg_MAD(ureg, d_sat, ureg_src(t), ureg_imm1f(ureg, 2.0f), ureg_imm1f(ureg, -1.0f));
+      break;
+   case D3D9_TOP_SUBTRACT:
+      ureg_ADD(ureg, d_sat, a1, ureg_negate(a2));
+      break;
+   case D3D9_TOP_ADDSMOOTH:
+      /* a1 + a2 - a1*a2 */
+      ureg_MUL(ureg, t, a1, a2);
+      ureg_ADD(ureg, t, a1, ureg_negate(ureg_src(t)));
+      ureg_ADD(ureg, d_sat, ureg_src(t), a2);
+      break;
+   case D3D9_TOP_BLENDDIFFUSEALPHA:
+      ureg_LRP(ureg, d, ureg_scalar(diffuse, TGSI_SWIZZLE_W), a1, a2);
+      break;
+   case D3D9_TOP_BLENDTEXTUREALPHA:
+      ureg_LRP(ureg, d, ureg_scalar(tex, TGSI_SWIZZLE_W), a1, a2);
+      break;
+   case D3D9_TOP_BLENDFACTORALPHA:
+      ureg_LRP(ureg, d, ureg_scalar(tfactor, TGSI_SWIZZLE_W), a1, a2);
+      break;
+   case D3D9_TOP_BLENDTEXTUREALPHAPM:
+      /* a1 + a2 * (1 - tex.a) */
+      ureg_ADD(ureg, t, ureg_imm1f(ureg, 1.0f), ureg_negate(ureg_scalar(tex, TGSI_SWIZZLE_W)));
+      ureg_MAD(ureg, d_sat, a2, ureg_src(t), a1);
+      break;
+   case D3D9_TOP_BLENDCURRENTALPHA:
+      ureg_LRP(ureg, d, ureg_scalar(current, TGSI_SWIZZLE_W), a1, a2);
+      break;
+   case D3D9_TOP_MODULATEALPHA_ADDCOLOR:
+      ureg_MAD(ureg, d_sat, ureg_scalar(a1, TGSI_SWIZZLE_W), a2, a1);
+      break;
+   case D3D9_TOP_MODULATECOLOR_ADDALPHA:
+      ureg_MAD(ureg, d_sat, a1, a2, ureg_scalar(a1, TGSI_SWIZZLE_W));
+      break;
+   case D3D9_TOP_MODULATEINVALPHA_ADDCOLOR:
+      ureg_ADD(ureg, t, ureg_imm1f(ureg, 1.0f), ureg_negate(ureg_scalar(a1, TGSI_SWIZZLE_W)));
+      ureg_MAD(ureg, d_sat, ureg_src(t), a2, a1);
+      break;
+   case D3D9_TOP_MODULATEINVCOLOR_ADDALPHA:
+      ureg_ADD(ureg, t, ureg_imm1f(ureg, 1.0f), ureg_negate(a1));
+      ureg_MAD(ureg, d_sat, ureg_src(t), a2, ureg_scalar(a1, TGSI_SWIZZLE_W));
+      break;
+   case D3D9_TOP_DOTPRODUCT3: {
+      struct ureg_dst p1 = ureg_DECL_temporary(ureg);
+      struct ureg_dst p2 = ureg_DECL_temporary(ureg);
+      ureg_MAD(ureg, p1, a1, ureg_imm1f(ureg, 2.0f), ureg_imm1f(ureg, -1.0f));
+      ureg_MAD(ureg, p2, a2, ureg_imm1f(ureg, 2.0f), ureg_imm1f(ureg, -1.0f));
+      ureg_DP3(ureg, d_sat, ureg_src(p1), ureg_src(p2));
+      ureg_release_temporary(ureg, p2);
+      ureg_release_temporary(ureg, p1);
+      break;
+   }
+   case D3D9_TOP_MULTIPLYADD:
+      ureg_MAD(ureg, d_sat, a1, a2, a0);
+      break;
+   case D3D9_TOP_LERP:
+      ureg_LRP(ureg, d, a0, a1, a2);
+      break;
+   default:
+      ureg_MOV(ureg, d, a1);
+      break;
+   }
+   ureg_release_temporary(ureg, t);
+}
+
 const struct tgsi_token *
-d3d9_create_ffp_ps(bool has_tex0,
-                   bool has_color,
+d3d9_create_ffp_ps(const struct d3d9_ffp_ps_key *key,
                    struct d3d9_shader_info *out)
 {
+   if (!key || !out)
+      return NULL;
+
    memset(out, 0, sizeof(*out));
    out->is_ps = true;
    out->major_ver = 3;
@@ -1614,29 +1839,113 @@ d3d9_create_ffp_ps(bool has_tex0,
    if (!ureg)
       return NULL;
 
-   struct ureg_src in_col = ureg_imm4f(ureg, 1.0f, 1.0f, 1.0f, 1.0f);
-   if (has_color) {
-      in_col = ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_GENERIC,
-                                  d3d9_semantic_to_generic(D3D9_USAGE_COLOR, 0),
-                                  TGSI_INTERPOLATE_PERSPECTIVE);
+   ureg_DECL_constant2D(ureg, 0, D3D9_CB_TOTAL_VEC4 - 1, 0);
+
+   struct ureg_src in_col0 = ureg_imm4f(ureg, 1.0f, 1.0f, 1.0f, 1.0f);
+   if (key->has_col0) {
+      in_col0 = ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_GENERIC,
+                                   d3d9_semantic_to_generic(D3D9_USAGE_COLOR, 0),
+                                   TGSI_INTERPOLATE_PERSPECTIVE);
    }
+   struct ureg_src in_col1 = ureg_imm4f(ureg, 0.0f, 0.0f, 0.0f, 1.0f);
+   if (key->has_col1) {
+      in_col1 = ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_GENERIC,
+                                   d3d9_semantic_to_generic(D3D9_USAGE_COLOR, 1),
+                                   TGSI_INTERPOLATE_PERSPECTIVE);
+   }
+
+   struct ureg_src tfactor = ureg_src_dimension(
+      ureg_src_register(TGSI_FILE_CONSTANT, D3D9_CB_AUX_BASE + 1), 0);
+
+   struct ureg_dst cur = ureg_DECL_temporary(ureg);
+   struct ureg_dst tmp_reg = ureg_DECL_temporary(ureg);
+   ureg_MOV(ureg, cur, in_col0);
+   ureg_MOV(ureg, tmp_reg, ureg_imm4f(ureg, 0.0f, 0.0f, 0.0f, 0.0f));
+
+   struct ureg_src tc_in[8];
+   bool tc_decl[8] = { false };
+
+   for (unsigned s = 0; s < D3D9_FFP_PS_MAX_STAGES; ++s) {
+      const struct d3d9_ffp_stage_key *st = &key->st[s];
+      if (st->color_op == D3D9_TOP_DISABLE)
+         break;
+
+      bool need_tex = ffp_op_uses_tex(st->color_op, st->color_arg1, st->color_arg2, st->color_arg0) ||
+                      ffp_op_uses_tex(st->alpha_op, st->alpha_arg1, st->alpha_arg2, st->alpha_arg0);
+
+      struct ureg_dst tex_sample = ureg_DECL_temporary(ureg);
+      if (need_tex && st->has_tex) {
+         unsigned tc = st->texcoord_idx & 7u;
+         if (!tc_decl[tc]) {
+            tc_in[tc] = ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_GENERIC,
+                                           d3d9_semantic_to_generic(D3D9_USAGE_TEXCOORD, tc),
+                                           TGSI_INTERPOLATE_PERSPECTIVE);
+            tc_decl[tc] = true;
+         }
+         struct ureg_src samp = ureg_DECL_sampler(ureg, s);
+         out->sampler_mask |= (1u << s);
+         out->sampler_target[s] = TGSI_TEXTURE_2D;
+         ureg_TEX(ureg, tex_sample, TGSI_TEXTURE_2D, tc_in[tc], samp);
+      } else {
+         ureg_MOV(ureg, tex_sample, ureg_imm4f(ureg, 1.0f, 1.0f, 1.0f, 1.0f));
+      }
+
+      struct ureg_src st_const = ureg_src_dimension(
+         ureg_src_register(TGSI_FILE_CONSTANT, D3D9_CB_AUX_BASE + 2 + s), 0);
+
+      struct ureg_dst a1 = ureg_DECL_temporary(ureg);
+      struct ureg_dst a2 = ureg_DECL_temporary(ureg);
+      struct ureg_dst a0 = ureg_DECL_temporary(ureg);
+      struct ureg_dst res_val = ureg_DECL_temporary(ureg);
+      ureg_MOV(ureg, res_val, ureg_src(cur));
+
+      /* Color channel (RGB) */
+      ffp_load_arg(ureg, a1, st->color_arg1, in_col0, ureg_src(cur), ureg_src(tex_sample),
+                   tfactor, in_col1, ureg_src(tmp_reg), st_const);
+      ffp_load_arg(ureg, a2, st->color_arg2, in_col0, ureg_src(cur), ureg_src(tex_sample),
+                   tfactor, in_col1, ureg_src(tmp_reg), st_const);
+      if (st->color_op == D3D9_TOP_MULTIPLYADD || st->color_op == D3D9_TOP_LERP) {
+         ffp_load_arg(ureg, a0, st->color_arg0, in_col0, ureg_src(cur), ureg_src(tex_sample),
+                      tfactor, in_col1, ureg_src(tmp_reg), st_const);
+      }
+      ffp_emit_op(ureg, res_val, TGSI_WRITEMASK_XYZ, st->color_op,
+                  ureg_src(a1), ureg_src(a2), ureg_src(a0),
+                  in_col0, ureg_src(cur), ureg_src(tex_sample), tfactor);
+
+      /* Alpha channel (W) */
+      if (st->alpha_op != D3D9_TOP_DISABLE) {
+         ffp_load_arg(ureg, a1, st->alpha_arg1, in_col0, ureg_src(cur), ureg_src(tex_sample),
+                      tfactor, in_col1, ureg_src(tmp_reg), st_const);
+         ffp_load_arg(ureg, a2, st->alpha_arg2, in_col0, ureg_src(cur), ureg_src(tex_sample),
+                      tfactor, in_col1, ureg_src(tmp_reg), st_const);
+         if (st->alpha_op == D3D9_TOP_MULTIPLYADD || st->alpha_op == D3D9_TOP_LERP) {
+            ffp_load_arg(ureg, a0, st->alpha_arg0, in_col0, ureg_src(cur), ureg_src(tex_sample),
+                         tfactor, in_col1, ureg_src(tmp_reg), st_const);
+         }
+         ffp_emit_op(ureg, res_val, TGSI_WRITEMASK_W, st->alpha_op,
+                     ureg_src(a1), ureg_src(a2), ureg_src(a0),
+                     in_col0, ureg_src(cur), ureg_src(tex_sample), tfactor);
+      }
+
+      if (st->result_arg == 1)
+         ureg_MOV(ureg, tmp_reg, ureg_src(res_val));
+      else
+         ureg_MOV(ureg, cur, ureg_src(res_val));
+
+      ureg_release_temporary(ureg, res_val);
+      ureg_release_temporary(ureg, a0);
+      ureg_release_temporary(ureg, a2);
+      ureg_release_temporary(ureg, a1);
+      ureg_release_temporary(ureg, tex_sample);
+   }
+
+   emit_alpha_test_kill(ureg, ureg_src(cur));
+
    struct ureg_dst out_col = ureg_DECL_output(ureg, TGSI_SEMANTIC_COLOR, 0);
+   ureg_MOV(ureg, out_col, ureg_src(cur));
 
-   if (has_tex0) {
-      struct ureg_src in_tex = ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_GENERIC,
-                                                  d3d9_semantic_to_generic(D3D9_USAGE_TEXCOORD, 0),
-                                                  TGSI_INTERPOLATE_PERSPECTIVE);
-      struct ureg_src samp = ureg_DECL_sampler(ureg, 0);
-      struct ureg_dst t = ureg_DECL_temporary(ureg);
-      out->sampler_mask = 1u;
-      out->sampler_target[0] = TGSI_TEXTURE_2D;
-      ureg_TEX(ureg, t, TGSI_TEXTURE_2D, in_tex, samp);
-      ureg_MUL(ureg, out_col, ureg_src(t), in_col);
-      ureg_release_temporary(ureg, t);
-   } else {
-      ureg_MOV(ureg, out_col, in_col);
-   }
-
+   ureg_release_temporary(ureg, tmp_reg);
+   ureg_release_temporary(ureg, cur);
    ureg_END(ureg);
    out->tokens = ureg_get_tokens(ureg, &out->num_tokens);
    ureg_destroy(ureg);

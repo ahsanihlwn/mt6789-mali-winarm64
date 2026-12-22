@@ -1,5 +1,6 @@
 pub mod dummy;
 pub mod mali_wddm;
+pub mod media_encoder;
 
 use serde::{Deserialize, Serialize};
 

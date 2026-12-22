@@ -7,13 +7,13 @@ if (Test-Path $busPkg) { Remove-Item -Recurse -Force $busPkg }
 if (Test-Path $epPkg)  { Remove-Item -Recurse -Force $epPkg }
 New-Item -ItemType Directory -Force -Path $busPkg, $epPkg | Out-Null
 
-$wdk   = Join-Path $root '.cache\p13001l-port\windows-wdk\extracted\c'
+$wdk   = Join-Path $root 'wdk\extracted\c'
 $sdk   = 'C:\Program Files (x86)\Windows Kits\10'
 $vc    = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Tools'
 $clang = Join-Path $vc 'Llvm\bin\clang.exe'
 $link  = Join-Path $vc 'MSVC\14.50.35717\bin\Hostx64\x64\link.exe'
 $dump  = Join-Path $vc 'MSVC\14.50.35717\bin\Hostx64\x64\dumpbin.exe'
-$cert  = Join-Path $root '.cache\p13001l-port\windows-pogo-cert'
+$cert  = Join-Path $root 'certs'
 $sign  = Join-Path $sdk 'bin\10.0.26100.0\x64\signtool.exe'
 $cat   = Join-Path $wdk 'bin\10.0.26100.0\x86\Inf2Cat.exe'
 
@@ -48,17 +48,17 @@ if ($imp -match '__chkstk') { throw 'Unexpected __chkstk!' }
 Write-Host 'IMPORTS_CLEAN'
 
 Copy-Item "$dir\MtkMaliPciBus.inf" "$busPkg\MtkMaliPciBus.inf"
-& $sign sign /fd SHA256 /f "$cert\test.pfx" /p p13001l-local-test "$busPkg\MtkMaliPciBus.sys" | Out-Null
+& $sign sign /fd SHA256 /f "$cert\test.pfx" /p local-test "$busPkg\MtkMaliPciBus.sys" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Sign sys failed' }
 & $cat "/driver:$busPkg" /os:10_GE_ARM64 /verbose *> "$dir\inf2cat_bus.log"
 if ($LASTEXITCODE -ne 0) { Get-Content "$dir\inf2cat_bus.log" | Select-Object -Last 20; throw 'Inf2Cat bus failed' }
-& $sign sign /fd SHA256 /f "$cert\test.pfx" /p p13001l-local-test "$busPkg\MtkMaliPciBus.cat" | Out-Null
+& $sign sign /fd SHA256 /f "$cert\test.pfx" /p local-test "$busPkg\MtkMaliPciBus.cat" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Sign bus cat failed' }
 
 Copy-Item "$dir\MtkMaliPciView.inf" "$epPkg\MtkMaliPciView.inf"
 & $cat "/driver:$epPkg" /os:10_GE_ARM64 /verbose *> "$dir\inf2cat_ep.log"
 if ($LASTEXITCODE -ne 0) { Get-Content "$dir\inf2cat_ep.log" | Select-Object -Last 20; throw 'Inf2Cat ep failed' }
-& $sign sign /fd SHA256 /f "$cert\test.pfx" /p p13001l-local-test "$epPkg\MtkMaliPciView.cat" | Out-Null
+& $sign sign /fd SHA256 /f "$cert\test.pfx" /p local-test "$epPkg\MtkMaliPciView.cat" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Sign ep cat failed' }
 
 Write-Host '=== MTKMALIPCIVIEW PACKAGES BUILT & SIGNED ==='

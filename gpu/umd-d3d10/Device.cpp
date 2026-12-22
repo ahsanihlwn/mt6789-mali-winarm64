@@ -681,6 +681,9 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
 
    enum pipe_format format = FormatTranslate(Format, false);
    if (format == PIPE_FORMAT_NONE) {
+      format = FormatTranslate(Format, true);
+   }
+   if (format == PIPE_FORMAT_NONE) {
       *pFormatCaps = D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED;
       return;
    }
@@ -699,11 +702,33 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
    }
 
-   if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 0, 0,
-                                   PIPE_BIND_SAMPLER_VIEW))
+   const bool canSample = screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 0, 0,
+                                                      PIPE_BIND_SAMPLER_VIEW);
+   if (canSample) {
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
-   if (FormatSupportsMsaaColor(screen, format, PIPE_TEXTURE_2D))
+      *pFormatCaps |= 0x00004000u; /* D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER */
+   }
+   if (FormatSupportsMsaaColor(screen, format, PIPE_TEXTURE_2D)) {
       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+      if (canSample)
+         *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
+   }
+   if (screen->is_format_supported(screen, format, PIPE_BUFFER, 0, 0,
+                                   PIPE_BIND_VERTEX_BUFFER)) {
+      *pFormatCaps |= 0x00000100u; /* D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER */
+   }
+   if (screen->is_format_supported(screen, format, PIPE_BUFFER, 0, 0,
+                                   PIPE_BIND_SAMPLER_VIEW)) {
+      *pFormatCaps |= 0x00000400u; /* D3D11_1DDI_FORMAT_SUPPORT_BUFFER */
+   }
+   if (Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+       Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+       Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+       Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
+       Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+       Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
+      *pFormatCaps |= 0x00200000u; /* D3D11_1DDI_FORMAT_SUPPORT_DISPLAY */
+   }
 }
 
 

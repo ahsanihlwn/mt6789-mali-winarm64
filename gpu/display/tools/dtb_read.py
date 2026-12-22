@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """dtb_read.py - minimal, dependency-free flattened device tree reader.
 
-Used to pull the *panel configuration* out of the stock device tree of the
-itel P13001L, so the Windows display driver can carry the same numbers as
-data (the way the Android device tree carries them, and the way Qualcomm
-carries them in an extension INF).
+Used to pull the *panel configuration* out of a stock MT6789 device tree,
+so the Windows display driver can carry the same numbers as data (the way
+the Android device tree carries them, and the way Qualcomm carries them in
+an extension INF).
 
 The stock DTB lives outside this repository (the firmware workspace keeps it
 under .cache/.../evidence/stock-contract/vendor-main.dtb). Point this script at

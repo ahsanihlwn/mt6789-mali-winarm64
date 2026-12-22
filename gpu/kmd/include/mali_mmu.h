@@ -69,7 +69,7 @@
  * kbase only sets AS_TRANSCFG_PTW_SH_OS when
  * kbdev->system_coherency != COHERENCY_NONE (kbase_mmu_hw_configure() in
  * mmu/mali_kbase_mmu_hw_direct.c). MT6789 is a non-coherent Mali, so the
- * vendor value is zero here. Verified on P13001L: with either PTW_SH_OS or
+ * vendor value is zero here. Verified on MT6789 Mali-G57 MC2: with either PTW_SH_OS or
  * PTW_SH_IS set the page-table walk fails at level 0 for every access, so
  * the PTW never even reads the top-level table. With PTW_SH = 0 the walk
  * proceeds. Keep this at 0 unless a coherent SoC is added to the table.

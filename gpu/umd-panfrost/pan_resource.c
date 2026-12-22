@@ -2491,6 +2491,7 @@ panfrost_ptr_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
 
             prsrc->owns_label = pan_resource(trans->staging.rsrc)->owns_label;
             pan_resource(trans->staging.rsrc)->owns_label = false;
+            panfrost_dirty_state_all(ctx);
          } else {
             bool discard = panfrost_can_discard(&prsrc->base, &transfer->box,
                                                 transfer->usage);
@@ -2545,6 +2546,7 @@ panfrost_ptr_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
                   prsrc->plane.layout.slices[0].tiled_or_linear.row_stride_B, 0,
                   0, transfer->box.width, transfer->box.height, trans->map,
                   transfer->stride, 0, 0);
+               panfrost_dirty_state_all(ctx);
             } else {
                panfrost_store_tiled_images(trans, prsrc);
             }

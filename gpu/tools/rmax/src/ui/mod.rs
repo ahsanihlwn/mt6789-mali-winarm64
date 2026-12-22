@@ -571,7 +571,7 @@ fn record(ui: &UiState, driver: &dyn GpuDriver, ctx: &mut ViewContext<crate::RMa
     let snap_btn_label = if driver.identity().is_dummy {
         format!("Save Replay ({}s)", r.replay_seconds)
     } else {
-        "Capture Upright Snapshot".to_string()
+        "Take Screenshot (PNG)".to_string()
     };
 
     StackPanel::new().spacing(16.0).children((

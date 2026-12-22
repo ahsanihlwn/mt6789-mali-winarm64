@@ -103,10 +103,12 @@ panfrost_blitter_draw_rectangle(struct blitter_context *blitter,
    };
    ctx->set_viewport_states(ctx, 0, 1, &viewport_state);
 
-   /* Map texture coordinates to the fullscreen framebuffer. */
-   struct blitter_attrib fs_attrib;
-   if (type == UTIL_BLITTER_ATTRIB_TEXCOORD_XY ||
-       type == UTIL_BLITTER_ATTRIB_TEXCOORD_XYZW) {
+   /* Map texture coordinates to the fullscreen framebuffer.
+    * NOTE: util_blitter_clear_render_target passes attrib == NULL with
+    * UTIL_BLITTER_ATTRIB_NONE, so NEVER dereference attrib unconditionally! */
+   struct blitter_attrib fs_attrib = {0};
+   if ((type == UTIL_BLITTER_ATTRIB_TEXCOORD_XY ||
+        type == UTIL_BLITTER_ATTRIB_TEXCOORD_XYZW) && attrib) {
       float dfdx = (attrib->texcoord.x2 - attrib->texcoord.x1) / (x2 - x1);
       float dfdy = (attrib->texcoord.y2 - attrib->texcoord.y1) / (y2 - y1);
       float w = pctx->pipe_framebuffer.width;
@@ -116,7 +118,9 @@ panfrost_blitter_draw_rectangle(struct blitter_context *blitter,
       fs_attrib.texcoord.y1 -= dfdy * y1;
       fs_attrib.texcoord.x2 += dfdx * (w - x2);
       fs_attrib.texcoord.y2 += dfdy * (h - y2);
-   };
+   } else if (attrib) {
+      fs_attrib = *attrib;
+   }
 
    scr->vtbl.draw_fullscreen(pan_context(ctx), get_vs(blitter), type,
                              &fs_attrib);
@@ -303,6 +307,39 @@ panfrost_blitter_clear(struct pipe_context *pipe, unsigned buffers,
 
    if (!panfrost_render_condition_check(ctx))
       return;
+
+   /* Honor scissor_state strictly: HW tile clears and util_blitter_clear wipe
+    * the entire framebuffer, so any strict sub-rectangle clear must route
+    * through bounded clear_render_target / clear_depth_stencil quads. */
+   if (scissor_state) {
+      unsigned fb_w = ctx->pipe_framebuffer.width;
+      unsigned fb_h = ctx->pipe_framebuffer.height;
+      unsigned x0 = MIN2(scissor_state->minx, fb_w);
+      unsigned y0 = MIN2(scissor_state->miny, fb_h);
+      unsigned x1 = MIN2(scissor_state->maxx, fb_w);
+      unsigned y1 = MIN2(scissor_state->maxy, fb_h);
+      if (x1 <= x0 || y1 <= y0)
+         return;
+      if (x0 > 0 || y0 > 0 || x1 < fb_w || y1 < fb_h) {
+         unsigned rw = x1 - x0;
+         unsigned rh = y1 - y0;
+         for (unsigned i = 0; i < ctx->pipe_framebuffer.nr_cbufs; ++i) {
+            if ((buffers & (PIPE_CLEAR_COLOR0 << i)) &&
+                ctx->pipe_framebuffer.cbufs[i].texture) {
+               panfrost_blitter_clear_render_target(
+                  pipe, &ctx->pipe_framebuffer.cbufs[i], color,
+                  x0, y0, rw, rh, false);
+            }
+         }
+         unsigned ds_bufs = buffers & PIPE_CLEAR_DEPTHSTENCIL;
+         if (ds_bufs && ctx->pipe_framebuffer.zsbuf.texture) {
+            panfrost_blitter_clear_depth_stencil(
+               pipe, &ctx->pipe_framebuffer.zsbuf, ds_bufs, depth, stencil,
+               x0, y0, rw, rh, false);
+         }
+         return;
+      }
+   }
 
    if (panfrost_blitter_try_batch_clear(ctx, buffers, color, depth, stencil))
       return;

@@ -1537,7 +1537,7 @@ static void CheckDirectDisplayRequesters(void)
 
 static void CheckPrimaryFlip(void)
 {
-    /* Primary plane from the photographed P13001L R8 capture, with alpha
+    /* Primary plane from the photographed MT6789 R8 capture, with alpha
      * normalized as LkHandoffDxe does before publishing the BGRX GOP. */
     static UINT32 registers[0x1000 / 4];
     registers[0x00c / 4] = 0x00400001u;
@@ -1852,7 +1852,7 @@ int main(void)
     /* --- panel descriptor ------------------------------------------------- */
     const MTK_DISP_PANEL_DESC *p =
         MtkDispGetPanelByName("m100t_ft8205_jt130wuf001a01_pen_wuxga");
-    check(p != NULL, "P13001L panel descriptor found");
+    check(p != NULL, "MT6789 panel descriptor found");
     check(MtkDispGetPanelByName("m100t_nonexistent") == NULL, "unknown panel rejected");
     check(MtkDispGetPanelByName(NULL) == NULL, "NULL panel name rejected");
 

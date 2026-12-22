@@ -450,6 +450,51 @@ fn main() {
             }
         }
     }
+    if args.len() >= 3 && args[1] == "--snapshot" {
+        let out_path = std::path::PathBuf::from(&args[2]);
+        let w = args.get(3).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1920);
+        let h = args.get(4).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1200);
+        let Some(mut drv) = MaliWddmDriver::open() else {
+            eprintln!("ERROR: Failed to open MaliControl.dll session");
+            std::process::exit(2);
+        };
+        match drv.cli_capture_snapshot(&out_path, w, h) {
+            Ok(msg) => {
+                println!("{}", msg);
+                return;
+            }
+            Err(err) => {
+                eprintln!("ERROR: {}", err);
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.len() >= 4 && args[1] == "--record" {
+        let out_path = std::path::PathBuf::from(&args[2]);
+        let secs = args[3].parse::<u32>().unwrap_or(4);
+        let w = args.get(4).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1920);
+        let h = args.get(5).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1200);
+        let fps = args.get(6).and_then(|s| s.parse::<u32>().ok()).unwrap_or(30);
+        let audio = match args.get(7).map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("muted") | Some("none") => AudioSource::Muted,
+            Some("both") | Some("mic") => AudioSource::SystemAndMic,
+            _ => AudioSource::SystemOnly,
+        };
+        let Some(mut drv) = MaliWddmDriver::open() else {
+            eprintln!("ERROR: Failed to open MaliControl.dll session");
+            std::process::exit(2);
+        };
+        match drv.cli_record_mp4(&out_path, secs, w, h, fps, audio) {
+            Ok(msg) => {
+                println!("{}", msg);
+                return;
+            }
+            Err(err) => {
+                eprintln!("ERROR: {}", err);
+                std::process::exit(1);
+            }
+        }
+    }
     App::run_component::<RMaxApp>(()).unwrap();
 }
 

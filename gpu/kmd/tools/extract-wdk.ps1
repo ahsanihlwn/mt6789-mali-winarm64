@@ -54,7 +54,7 @@ if (-not $Dest) { $Dest = Join-Path $repoRoot 'external\wdk' }
 
 if (-not $Nupkg) {
     $candidates = @(
-        (Join-Path $projRoot 'edk2-UEFI-mtk\.cache\p13001l-port\windows-wdk'),
+        (Join-Path $projRoot 'wdk'),
         (Join-Path $repoRoot 'external')
     ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
     $Nupkg = Get-ChildItem -LiteralPath $candidates -Filter 'microsoft.windows.wdk.*.nupkg' -File -ErrorAction SilentlyContinue |

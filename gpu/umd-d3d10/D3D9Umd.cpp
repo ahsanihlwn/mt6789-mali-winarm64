@@ -64,8 +64,31 @@ D3D9DebugEnabled(void)
 #endif
 
 static const D3DDDIFORMAT kFmtNV12 = (D3DDDIFORMAT)MAKEFOURCC('N', 'V', '1', '2');
+static const D3DDDIFORMAT kFmtNULL = (D3DDDIFORMAT)MAKEFOURCC('N', 'U', 'L', 'L');
+static const D3DDDIFORMAT kFmtINTZ = (D3DDDIFORMAT)MAKEFOURCC('I', 'N', 'T', 'Z');
+static const D3DDDIFORMAT kFmtDF24 = (D3DDDIFORMAT)MAKEFOURCC('D', 'F', '2', '4');
+static const D3DDDIFORMAT kFmtDF16 = (D3DDDIFORMAT)MAKEFOURCC('D', 'F', '1', '6');
+static const D3DDDIFORMAT kFmtATI1 = (D3DDDIFORMAT)MAKEFOURCC('A', 'T', 'I', '1');
+static const D3DDDIFORMAT kFmtATI2 = (D3DDDIFORMAT)MAKEFOURCC('A', 'T', 'I', '2');
+
+#define D3D9_MAX_VS_SAMPLERS 4
+#define D3D9_STATESET_BEGIN   0u
+#define D3D9_STATESET_END     1u
+#define D3D9_STATESET_DELETE  2u
+#define D3D9_STATESET_EXECUTE 3u
+#define D3D9_STATESET_CAPTURE 4u
+#define D3D9_STATESET_CREATE  5u
 
 /* ---- Internal structs ---- */
+
+struct D3D9Device;
+struct D3D9StateBlock;
+
+struct D3D9DevLock {
+   CRITICAL_SECTION *cs;
+   explicit D3D9DevLock(CRITICAL_SECTION *c) : cs(c) { if (cs) EnterCriticalSection(cs); }
+   ~D3D9DevLock() { if (cs) LeaveCriticalSection(cs); }
+};
 
 struct D3D9Adapter {
    HANDLE hRTAdapter;
@@ -80,7 +103,18 @@ struct D3D9SharedRelease {
    D3D9SharedRelease *next;
 };
 
+struct D3D9RenameCookie {
+   D3D9RenameCookie *prev;
+   D3D9RenameCookie *next;
+   struct pipe_resource *new_resource;
+   UINT sub;
+};
+
 struct D3D9Resource {
+   D3D9Device *owner_dev;
+   D3D9Resource *dev_prev;
+   D3D9Resource *dev_next;
+
    HANDLE hRTResource;
    D3DDDIFORMAT format;
    enum pipe_format pipe_fmt;
@@ -97,6 +131,7 @@ struct D3D9Resource {
    bool is_runtime_bgra;
    bool is_primary;
    bool is_yuv_sysmem;
+   bool is_null_rt;
 
    struct pipe_resource *resource;
    D3DKMT_HANDLE runtime_allocation;
@@ -104,9 +139,14 @@ struct D3D9Resource {
 
    /* Active CPU lock state (one per subresource, dynamically sized) */
    struct pipe_transfer **transfers;
+   struct pipe_transfer **async_transfers;
    struct pipe_resource **staging;
    struct pipe_box *staging_box;
    bool *staging_dirty;
+
+   /* Pending WDDM LockAsync(Discard) renamed generations awaiting pfnRename */
+   D3D9RenameCookie *rename_cookies;
+   struct pipe_resource *latest_async_res;
 
    /* Optional CPU backing for YUV offscreenplain surfaces (NV12/YUY2) */
    uint8_t *yuv_mem;
@@ -119,7 +159,7 @@ struct D3D9Resource {
    UINT *sys_pitch;
    UINT *sys_slice_pitch;
 
-   /* Cached sampler view */
+   /* Cached sampler view (owned by owner_dev->pipe's ralloc context) */
    struct pipe_sampler_view *sv;
    bool sv_srgb;
 };
@@ -133,6 +173,18 @@ struct D3D9ShaderObj {
    bool is_ps;
    void *pipe_handle;
    struct d3d9_shader_info info;
+};
+
+struct D3D9FfpVsEntry {
+   struct d3d9_ffp_vs_key key;
+   D3D9ShaderObj *shader;
+   D3D9FfpVsEntry *next;
+};
+
+struct D3D9FfpPsEntry {
+   struct d3d9_ffp_ps_key key;
+   D3D9ShaderObj *shader;
+   D3D9FfpPsEntry *next;
 };
 
 struct D3D9Query {
@@ -170,13 +222,74 @@ struct D3D9StreamBinding {
 #define D3D9_MAX_STREAMS 16
 #define D3D9_MAX_RTS 4
 
+struct D3D9StateBlock {
+   D3D9StateBlock *prev;
+   D3D9StateBlock *next;
+   D3DSTATEBLOCKTYPE type;
+
+   bool has_rs[D3D9_MAX_RS];
+   UINT rs[D3D9_MAX_RS];
+
+   bool has_samp[D3D9_MAX_SAMPLERS];
+   D3D9SamplerState samp[D3D9_MAX_SAMPLERS];
+   bool has_vs_samp[D3D9_MAX_VS_SAMPLERS];
+   D3D9SamplerState vs_samp[D3D9_MAX_VS_SAMPLERS];
+
+   bool has_tex[D3D9_MAX_SAMPLERS];
+   D3D9Resource *tex[D3D9_MAX_SAMPLERS];
+   bool has_vs_tex[D3D9_MAX_VS_SAMPLERS];
+   D3D9Resource *vs_tex[D3D9_MAX_VS_SAMPLERS];
+
+   bool has_tss[8][36];
+   UINT tss[8][36];
+
+   bool has_vs;
+   D3D9ShaderObj *vs;
+   bool has_ps;
+   D3D9ShaderObj *ps;
+   bool has_vdecl;
+   D3D9VertexDecl *vdecl;
+
+   bool has_stream[D3D9_MAX_STREAMS];
+   D3D9StreamBinding streams[D3D9_MAX_STREAMS];
+   bool has_ib;
+   D3D9Resource *ib;
+   UINT ib_stride;
+
+   bool has_vp;
+   D3DDDIARG_VIEWPORTINFO vp;
+   bool has_zrange;
+   D3DDDIARG_ZRANGE zrange;
+   bool has_scissor;
+   RECT scissor;
+
+   bool has_vs_cb;
+   bool has_vs_cb_reg[D3D9_CB_TOTAL_VEC4];
+   float vs_cb[D3D9_CB_TOTAL_VEC4][4];
+   bool has_ps_cb;
+   bool has_ps_cb_reg[D3D9_CB_TOTAL_VEC4];
+   float ps_cb[D3D9_CB_TOTAL_VEC4][4];
+   bool has_mat;
+   float mat_world[16];
+   float mat_view[16];
+   float mat_proj[16];
+};
+
 struct D3D9Device {
    D3D9Adapter *adapter;
    HANDLE hRTDevice;
    D3DDDI_DEVICECALLBACKS cb;
 
+   CRITICAL_SECTION dev_lock;
    struct pipe_context *pipe;
    struct cso_context *cso;
+
+   /* Live resources & stateblocks owned by this device (for safe teardown) */
+   D3D9Resource *res_list;
+   D3D9StateBlock *sb_list;
+   D3D9StateBlock *recording_sb;
+   UINT bound_fs_views;
+   UINT bound_vs_views;
 
    /* WDDM paging & present */
    SRWLOCK paging_lock;
@@ -188,6 +301,11 @@ struct D3D9Device {
    const volatile UINT64 *present_sync_cpu;
    UINT64 present_sync_value;
    bool present_sync_failed;
+   D3DKMT_HANDLE hPresentDoneSync;
+   const volatile UINT64 *present_done_cpu;
+   HANDLE hPresentDoneEvent;
+   UINT64 present_done_value;
+   bool present_done_failed;
 
    /* Lazy present staging allocation if a non-runtime RT is presented directly */
    HANDLE hFallbackRtRes;
@@ -221,8 +339,12 @@ struct D3D9Device {
 
    D3D9SamplerState samp[D3D9_MAX_SAMPLERS];
    D3D9Resource *tex[D3D9_MAX_SAMPLERS];
+   D3D9SamplerState vs_samp[D3D9_MAX_VS_SAMPLERS];
+   D3D9Resource *vs_tex[D3D9_MAX_VS_SAMPLERS];
    bool samp_dirty;
    bool tex_dirty;
+   bool vs_samp_dirty;
+   bool vs_tex_dirty;
 
    UINT tss[8][36];
 
@@ -237,9 +359,9 @@ struct D3D9Device {
    D3D9ShaderObj *ps;
    bool velems_dirty;
 
-   /* Cached FFP fallback shaders: [rhw][col][tex] */
-   D3D9ShaderObj *ffp_vs[2][2][2];
-   D3D9ShaderObj *ffp_ps[2][2];
+   /* Cached FFP fallback shaders */
+   D3D9FfpVsEntry *ffp_vs_list;
+   D3D9FfpPsEntry *ffp_ps_list;
 
    /* Constant buffers (host shadows -> uploaded to Gallium cb0) */
    float vs_cb[D3D9_CB_TOTAL_VEC4][4];
@@ -298,6 +420,9 @@ D3D9FormatToPipe(D3DDDIFORMAT fmt, bool srgb, bool *out_swiz_a8, bool *out_swiz_
    case D3DDDIFMT_DXT3:          return srgb ? PIPE_FORMAT_DXT3_SRGBA : PIPE_FORMAT_DXT3_RGBA;
    case D3DDDIFMT_DXT4:
    case D3DDDIFMT_DXT5:          return srgb ? PIPE_FORMAT_DXT5_SRGBA : PIPE_FORMAT_DXT5_RGBA;
+   case D3DDDIFMT_V8U8:          return PIPE_FORMAT_R8G8_SNORM;
+   case D3DDDIFMT_Q8W8V8U8:      return PIPE_FORMAT_R8G8B8A8_SNORM;
+   case D3DDDIFMT_V16U16:        return PIPE_FORMAT_R16G16_SNORM;
    case D3DDDIFMT_D16:
    case D3DDDIFMT_D16_LOCKABLE:  return PIPE_FORMAT_Z16_UNORM;
    case D3DDDIFMT_D24X8:         return PIPE_FORMAT_Z24X8_UNORM;
@@ -307,7 +432,14 @@ D3D9FormatToPipe(D3DDDIFORMAT fmt, bool srgb, bool *out_swiz_a8, bool *out_swiz_
    case D3DDDIFMT_INDEX16:       return PIPE_FORMAT_R16_UINT;
    case D3DDDIFMT_INDEX32:       return PIPE_FORMAT_R32_UINT;
    case D3DDDIFMT_VERTEXDATA:    return PIPE_FORMAT_R8_UINT;
-   default:                      return PIPE_FORMAT_NONE;
+   default:
+      if (fmt == kFmtINTZ) return PIPE_FORMAT_Z24_UNORM_S8_UINT;
+      if (fmt == kFmtDF24) return PIPE_FORMAT_Z24X8_UNORM;
+      if (fmt == kFmtDF16) return PIPE_FORMAT_Z16_UNORM;
+      if (fmt == kFmtATI1) return PIPE_FORMAT_RGTC1_UNORM;
+      if (fmt == kFmtATI2) return PIPE_FORMAT_RGTC2_UNORM;
+      if (fmt == kFmtNULL) return PIPE_FORMAT_B8G8R8A8_UNORM;
+      return PIPE_FORMAT_NONE;
    }
 }
 
@@ -435,15 +567,18 @@ D3D9FlushPendingReleases(D3D9Device *dev, bool drain)
    ReleaseSRWLockExclusive(&dev->paging_lock);
 
    if (rel || drain) {
-      struct pipe_fence_handle *fence = NULL;
-      dev->pipe->flush(dev->pipe, &fence, 0);
-      if (fence) {
-         dev->pipe->screen->fence_finish(dev->pipe->screen, dev->pipe, fence, 5000000000ull);
-         dev->pipe->screen->fence_reference(dev->pipe->screen, &fence, NULL);
+      if (dev->pipe) {
+         struct pipe_fence_handle *fence = NULL;
+         dev->pipe->flush(dev->pipe, &fence, 0);
+         if (fence) {
+            dev->pipe->screen->fence_finish(dev->pipe->screen, dev->pipe, fence, 5000000000ull);
+            dev->pipe->screen->fence_reference(dev->pipe->screen, &fence, NULL);
+         }
       }
       mali_drm_drain_wddm();
    } else {
-      dev->pipe->flush(dev->pipe, NULL, 0);
+      if (dev->pipe)
+         dev->pipe->flush(dev->pipe, NULL, 0);
       mali_drm_flush_wddm_batch();
    }
 
@@ -554,6 +689,72 @@ D3D9FlushAndOrderPresent(D3D9Device *dev)
       dev->pipe->screen->fence_reference(dev->pipe->screen, &fence, NULL);
    } else {
       mali_drm_drain_wddm();
+   }
+}
+
+static bool
+D3D9EnsurePresentDoneSync(D3D9Device *dev)
+{
+   if (dev->hPresentDoneSync && dev->present_done_cpu)
+      return true;
+   if (dev->present_done_failed)
+      return false;
+   if (!dev->cb.pfnCreateSynchronizationObject2Cb ||
+       !dev->cb.pfnSignalSynchronizationObjectFromGpuCb ||
+       !dev->cb.pfnWaitForSynchronizationObjectFromCpuCb ||
+       !dev->cb.pfnDestroySynchronizationObjectCb) {
+      dev->present_done_failed = true;
+      return false;
+   }
+   D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 c = {};
+   c.Info.Type = D3DDDI_MONITORED_FENCE;
+   c.Info.MonitoredFence.InitialFenceValue = 0;
+   if (FAILED(dev->cb.pfnCreateSynchronizationObject2Cb(dev->hRTDevice, &c)) ||
+       !c.hSyncObject || !c.Info.MonitoredFence.FenceValueCPUVirtualAddress) {
+      if (c.hSyncObject) {
+         D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT d = { c.hSyncObject };
+         dev->cb.pfnDestroySynchronizationObjectCb(dev->hRTDevice, &d);
+      }
+      dev->present_done_failed = true;
+      return false;
+   }
+   dev->hPresentDoneSync = c.hSyncObject;
+   dev->present_done_cpu =
+      static_cast<const volatile UINT64 *>(c.Info.MonitoredFence.FenceValueCPUVirtualAddress);
+   dev->present_done_value = 0;
+   if (!dev->hPresentDoneEvent)
+      dev->hPresentDoneEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+   return true;
+}
+
+/* Wait for the PresentCopy job submitted to dev->hContext to finish reading
+ * the swapchain backbuffer before returning. Without this, Panfrost's separate
+ * Node-0 context can immediately clear/overwrite a single-buffered COPY
+ * backbuffer (e.g. Java2D/Swing) before KMD PresentCopy finishes reading it! */
+static void
+D3D9WaitPresentComplete(D3D9Device *dev)
+{
+   if (!dev->hContext || !D3D9EnsurePresentDoneSync(dev))
+      return;
+   UINT64 doneVal = ++dev->present_done_value;
+   D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU sig = {};
+   sig.hContext = dev->hContext;
+   sig.ObjectCount = 1;
+   sig.ObjectHandleArray = &dev->hPresentDoneSync;
+   sig.MonitoredFenceValueArray = &doneVal;
+   if (FAILED(dev->cb.pfnSignalSynchronizationObjectFromGpuCb(dev->hRTDevice, &sig)))
+      return;
+   if (*dev->present_done_cpu >= doneVal)
+      return;
+   if (dev->hPresentDoneEvent) {
+      ResetEvent(dev->hPresentDoneEvent);
+      D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU w = {};
+      w.ObjectCount = 1;
+      w.ObjectHandleArray = &dev->hPresentDoneSync;
+      w.FenceValueArray = &doneVal;
+      w.hAsyncEvent = dev->hPresentDoneEvent;
+      if (SUCCEEDED(dev->cb.pfnWaitForSynchronizationObjectFromCpuCb(dev->hRTDevice, &w)))
+         WaitForSingleObject(dev->hPresentDoneEvent, 500);
    }
 }
 
@@ -699,56 +900,120 @@ Mat4Mul(float out[16], const float a[16], const float b[16])
    memcpy(out, r, sizeof(r));
 }
 
-/* ---- FFP shader cache ---- */
+/* ---- FFP shader cache & helpers ---- */
 
-static D3D9ShaderObj *
-D3D9GetFfpVs(D3D9Device *dev, bool rhw, bool has_col, bool has_tex)
+static inline void
+D3D9UnpackColor(UINT argb, float out[4])
 {
-   D3D9ShaderObj *&slot = dev->ffp_vs[rhw ? 1 : 0][has_col ? 1 : 0][has_tex ? 1 : 0];
-   if (slot)
-      return slot;
-   slot = (D3D9ShaderObj *)calloc(1, sizeof(*slot));
-   if (!slot)
-      return NULL;
-   const struct tgsi_token *toks = d3d9_create_ffp_vs(rhw, has_col, has_tex, &slot->info);
-   if (!toks) {
-      free(slot);
-      slot = NULL;
-      return NULL;
-   }
-   struct pipe_shader_state st = {};
-   st.tokens = toks;
-   slot->pipe_handle = dev->pipe->create_vs_state(dev->pipe, &st);
-   ureg_free_tokens(toks);
-   slot->info.tokens = NULL;
-   return slot;
+   out[0] = ((argb >> 16) & 0xFFu) / 255.0f;
+   out[1] = ((argb >> 8) & 0xFFu) / 255.0f;
+   out[2] = ((argb) & 0xFFu) / 255.0f;
+   out[3] = ((argb >> 24) & 0xFFu) / 255.0f;
 }
 
 static D3D9ShaderObj *
-D3D9GetFfpPs(D3D9Device *dev, bool has_tex, bool has_col)
+D3D9GetFfpVs(D3D9Device *dev, const struct d3d9_ffp_vs_key &key)
 {
-   D3D9ShaderObj *&slot = dev->ffp_ps[has_tex ? 1 : 0][has_col ? 1 : 0];
-   if (slot)
-      return slot;
-   slot = (D3D9ShaderObj *)calloc(1, sizeof(*slot));
-   if (!slot)
+   for (D3D9FfpVsEntry *e = dev->ffp_vs_list; e; e = e->next) {
+      if (memcmp(&e->key, &key, sizeof(key)) == 0)
+         return e->shader;
+   }
+   D3D9ShaderObj *sh = (D3D9ShaderObj *)calloc(1, sizeof(*sh));
+   if (!sh)
       return NULL;
-   slot->is_ps = true;
-   const struct tgsi_token *toks = d3d9_create_ffp_ps(has_tex, has_col, &slot->info);
+   const struct tgsi_token *toks = d3d9_create_ffp_vs(&key, &sh->info);
    if (!toks) {
-      free(slot);
-      slot = NULL;
+      free(sh);
       return NULL;
    }
    struct pipe_shader_state st = {};
    st.tokens = toks;
-   slot->pipe_handle = dev->pipe->create_fs_state(dev->pipe, &st);
+   sh->pipe_handle = dev->pipe->create_vs_state(dev->pipe, &st);
    ureg_free_tokens(toks);
-   slot->info.tokens = NULL;
-   return slot;
+   sh->info.tokens = NULL;
+   if (!sh->pipe_handle) {
+      free(sh);
+      return NULL;
+   }
+   D3D9FfpVsEntry *e = (D3D9FfpVsEntry *)calloc(1, sizeof(*e));
+   if (!e) {
+      dev->pipe->delete_vs_state(dev->pipe, sh->pipe_handle);
+      free(sh);
+      return NULL;
+   }
+   e->key = key;
+   e->shader = sh;
+   e->next = dev->ffp_vs_list;
+   dev->ffp_vs_list = e;
+   return sh;
+}
+
+static D3D9ShaderObj *
+D3D9GetFfpPs(D3D9Device *dev, const struct d3d9_ffp_ps_key &key)
+{
+   for (D3D9FfpPsEntry *e = dev->ffp_ps_list; e; e = e->next) {
+      if (memcmp(&e->key, &key, sizeof(key)) == 0)
+         return e->shader;
+   }
+   D3D9ShaderObj *sh = (D3D9ShaderObj *)calloc(1, sizeof(*sh));
+   if (!sh)
+      return NULL;
+   sh->is_ps = true;
+   const struct tgsi_token *toks = d3d9_create_ffp_ps(&key, &sh->info);
+   if (!toks) {
+      free(sh);
+      return NULL;
+   }
+   struct pipe_shader_state st = {};
+   st.tokens = toks;
+   sh->pipe_handle = dev->pipe->create_fs_state(dev->pipe, &st);
+   ureg_free_tokens(toks);
+   sh->info.tokens = NULL;
+   if (!sh->pipe_handle) {
+      free(sh);
+      return NULL;
+   }
+   D3D9FfpPsEntry *e = (D3D9FfpPsEntry *)calloc(1, sizeof(*e));
+   if (!e) {
+      dev->pipe->delete_fs_state(dev->pipe, sh->pipe_handle);
+      free(sh);
+      return NULL;
+   }
+   e->key = key;
+   e->shader = sh;
+   e->next = dev->ffp_ps_list;
+   dev->ffp_ps_list = e;
+   return sh;
 }
 
 /* ---- Flush Gallium state before Draw / Clear ---- */
+
+static void
+D3D9LinkResource(D3D9Device *dev, D3D9Resource *res)
+{
+   res->owner_dev = dev;
+   res->dev_prev = NULL;
+   res->dev_next = dev->res_list;
+   if (dev->res_list)
+      dev->res_list->dev_prev = res;
+   dev->res_list = res;
+}
+
+static void
+D3D9UnlinkResource(D3D9Device *dev, D3D9Resource *res)
+{
+   if (res->owner_dev != dev)
+      return;
+   if (res->dev_prev)
+      res->dev_prev->dev_next = res->dev_next;
+   else if (dev->res_list == res)
+      dev->res_list = res->dev_next;
+   if (res->dev_next)
+      res->dev_next->dev_prev = res->dev_prev;
+   res->dev_prev = NULL;
+   res->dev_next = NULL;
+   res->owner_dev = NULL;
+}
 
 static void
 D3D9SyncFramebuffer(D3D9Device *dev)
@@ -763,7 +1028,7 @@ D3D9SyncFramebuffer(D3D9Device *dev)
 
    for (UINT i = 0; i < D3D9_MAX_RTS; ++i) {
       D3D9Resource *r = dev->rt[i];
-      if (!r || !r->resource)
+      if (!r || !r->resource || r->is_null_rt)
          continue;
       UINT sub = dev->rt_subres[i];
       UINT level = sub % r->mip_levels;
@@ -1014,7 +1279,9 @@ D3D9SyncPipelineState(D3D9Device *dev, D3D9ShaderObj *active_vs, D3D9ShaderObj *
    }
 
    /* Samplers & textures for PS */
-   if (dev->samp_dirty || dev->tex_dirty) {
+   bool need_more_fs = (active_ps && active_ps->info.sampler_mask &&
+                        util_last_bit(active_ps->info.sampler_mask) > dev->bound_fs_views);
+   if (dev->samp_dirty || dev->tex_dirty || need_more_fs) {
       struct pipe_sampler_state sstates[D3D9_MAX_SAMPLERS];
       const struct pipe_sampler_state *sstate_ptrs[D3D9_MAX_SAMPLERS];
       struct pipe_sampler_view *views[D3D9_MAX_SAMPLERS] = {};
@@ -1085,12 +1352,64 @@ D3D9SyncPipelineState(D3D9Device *dev, D3D9ShaderObj *active_vs, D3D9ShaderObj *
          if (needed > max_samp)
             max_samp = needed;
       }
-      if (max_samp > 0) {
+      unsigned unbind_fs = (dev->bound_fs_views > max_samp) ? (dev->bound_fs_views - max_samp) : 0u;
+      if (max_samp > 0)
          cso_set_samplers(dev->cso, MESA_SHADER_FRAGMENT, max_samp, sstate_ptrs);
-         dev->pipe->set_sampler_views(dev->pipe, MESA_SHADER_FRAGMENT, 0, max_samp, 0, views);
-      }
+      if (max_samp > 0 || unbind_fs > 0)
+         dev->pipe->set_sampler_views(dev->pipe, MESA_SHADER_FRAGMENT, 0, max_samp, unbind_fs, views);
+      dev->bound_fs_views = max_samp;
       dev->samp_dirty = false;
       dev->tex_dirty = false;
+   }
+
+   /* Vertex texture fetch samplers & views (D3DVERTEXTEXTURESAMPLER0..3) */
+   if (dev->vs_samp_dirty || dev->vs_tex_dirty) {
+      struct pipe_sampler_state vs_sstates[D3D9_MAX_VS_SAMPLERS];
+      const struct pipe_sampler_state *vs_sstate_ptrs[D3D9_MAX_VS_SAMPLERS];
+      struct pipe_sampler_view *vs_views[D3D9_MAX_VS_SAMPLERS] = {};
+      unsigned max_vs_samp = 0;
+
+      for (unsigned i = 0; i < D3D9_MAX_VS_SAMPLERS; ++i) {
+         const D3D9SamplerState &ss = dev->vs_samp[i];
+         memset(&vs_sstates[i], 0, sizeof(vs_sstates[i]));
+         vs_sstates[i].wrap_s = D3D9WrapToPipe(ss.addr_u);
+         vs_sstates[i].wrap_t = D3D9WrapToPipe(ss.addr_v);
+         vs_sstates[i].wrap_r = D3D9WrapToPipe(ss.addr_w);
+         vs_sstates[i].mag_img_filter = (ss.mag_filter >= D3DTEXF_LINEAR) ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+         vs_sstates[i].min_img_filter = (ss.min_filter >= D3DTEXF_LINEAR) ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+         vs_sstates[i].min_mip_filter = (ss.mip_filter == D3DTEXF_NONE) ? PIPE_TEX_MIPFILTER_NONE :
+                                        ((ss.mip_filter >= D3DTEXF_LINEAR) ? PIPE_TEX_MIPFILTER_LINEAR : PIPE_TEX_MIPFILTER_NEAREST);
+         vs_sstates[i].lod_bias = ss.mip_lod_bias;
+         vs_sstates[i].min_lod = (float)ss.max_mip_level;
+         vs_sstates[i].max_lod = (ss.mip_filter == D3DTEXF_NONE) ? (float)ss.max_mip_level : 1000.0f;
+         vs_sstate_ptrs[i] = &vs_sstates[i];
+
+         D3D9Resource *tr = dev->vs_tex[i];
+         if (tr && tr->resource) {
+            bool want_srgb = ss.srgb_tex != 0;
+            if (!tr->sv || tr->sv_srgb != want_srgb) {
+               if (tr->sv)
+                  pipe_sampler_view_reference(&tr->sv, NULL);
+               struct pipe_sampler_view tmpl = {};
+               u_sampler_view_default_template(&tmpl, tr->resource, tr->resource->format);
+               enum pipe_format pf = D3D9FormatToPipe(tr->format, want_srgb, NULL, NULL, NULL);
+               if (pf != PIPE_FORMAT_NONE)
+                  tmpl.format = pf;
+               tr->sv = dev->pipe->create_sampler_view(dev->pipe, tr->resource, &tmpl);
+               tr->sv_srgb = want_srgb;
+            }
+            vs_views[i] = tr->sv;
+            max_vs_samp = i + 1;
+         }
+      }
+      unsigned unbind_vs = (dev->bound_vs_views > max_vs_samp) ? (dev->bound_vs_views - max_vs_samp) : 0u;
+      if (max_vs_samp > 0)
+         cso_set_samplers(dev->cso, MESA_SHADER_VERTEX, max_vs_samp, vs_sstate_ptrs);
+      if (max_vs_samp > 0 || unbind_vs > 0)
+         dev->pipe->set_sampler_views(dev->pipe, MESA_SHADER_VERTEX, 0, max_vs_samp, unbind_vs, vs_views);
+      dev->bound_vs_views = max_vs_samp;
+      dev->vs_samp_dirty = false;
+      dev->vs_tex_dirty = false;
    }
 
    /* Bind shaders */
@@ -1137,6 +1456,13 @@ D3D9PrepareVertexState(D3D9Device *dev, D3D9ShaderObj *active_vs,
             velems.velems[i].vertex_buffer_index = matched->Stream;
             velems.velems[i].src_format = D3D9DeclTypeToPipe(matched->Type);
             velems.velems[i].src_stride = dev->streams[matched->Stream].stride;
+            UINT freq = dev->streams[matched->Stream].freq;
+            if (freq & 0x80000000u /* D3DSTREAMSOURCE_INSTANCEDATA */) {
+               UINT div = freq & 0x3FFFFFFFu;
+               velems.velems[i].instance_divisor = div ? div : 1u;
+            } else {
+               velems.velems[i].instance_divisor = 0u;
+            }
             if (matched->Stream + 1u > max_stream)
                max_stream = matched->Stream + 1u;
          } else {
@@ -1202,20 +1528,54 @@ D3D9ResolveActiveShaders(D3D9Device *dev, D3D9ShaderObj **out_vs, D3D9ShaderObj 
    D3D9ShaderObj *vs = dev->vs;
    D3D9ShaderObj *ps = dev->ps;
 
-   bool rhw = false, has_col = false, has_tex = false;
+   bool rhw = false, has_col0 = false, has_col1 = false;
+   uint8_t tex_mask = 0;
    if (dev->vdecl) {
       for (UINT i = 0; i < dev->vdecl->count; ++i) {
-         if (dev->vdecl->elems[i].Usage == D3DDECLUSAGE_POSITIONT) rhw = true;
-         if (dev->vdecl->elems[i].Usage == D3DDECLUSAGE_COLOR) has_col = true;
-         if (dev->vdecl->elems[i].Usage == D3DDECLUSAGE_TEXCOORD) has_tex = true;
+         UCHAR u = dev->vdecl->elems[i].Usage;
+         UCHAR ui = dev->vdecl->elems[i].UsageIndex;
+         if (u == D3DDECLUSAGE_POSITIONT) rhw = true;
+         else if (u == D3DDECLUSAGE_COLOR) {
+            if (ui == 0) has_col0 = true;
+            else if (ui == 1) has_col1 = true;
+         } else if (u == D3DDECLUSAGE_TEXCOORD && ui < 8u) {
+            tex_mask |= (uint8_t)(1u << ui);
+         }
       }
    }
-   if (!vs)
-      vs = D3D9GetFfpVs(dev, rhw, has_col, has_tex);
+   if (!vs) {
+      struct d3d9_ffp_vs_key vkey = {};
+      vkey.rhw = rhw ? 1u : 0u;
+      vkey.has_col0 = has_col0 ? 1u : 0u;
+      vkey.has_col1 = has_col1 ? 1u : 0u;
+      vkey.tex_mask = tex_mask;
+      vs = D3D9GetFfpVs(dev, vkey);
+   }
    if (!ps) {
-      bool use_tex = (dev->tex[0] && dev->tex[0]->resource != NULL &&
-                      dev->tss[0][D3DDDITSS_COLOROP] != D3DTOP_DISABLE);
-      ps = D3D9GetFfpPs(dev, use_tex, has_col);
+      struct d3d9_ffp_ps_key pkey = {};
+      pkey.has_col0 = has_col0 ? 1u : 0u;
+      pkey.has_col1 = has_col1 ? 1u : 0u;
+      for (UINT s = 0; s < D3D9_FFP_PS_MAX_STAGES; ++s) {
+         UINT cop = dev->tss[s][D3DDDITSS_COLOROP];
+         if (cop == D3DTOP_DISABLE || cop == 0u) {
+            pkey.st[s].color_op = (uint8_t)D3DTOP_DISABLE;
+            break;
+         }
+         bool has_t = (dev->tex[s] && dev->tex[s]->resource != NULL);
+         pkey.st[s].has_tex = has_t ? 1u : 0u;
+         pkey.st[s].color_op = (uint8_t)(cop & 0xFFu);
+         pkey.st[s].color_arg1 = (uint8_t)(dev->tss[s][D3DDDITSS_COLORARG1] & 0x3Fu);
+         pkey.st[s].color_arg2 = (uint8_t)(dev->tss[s][D3DDDITSS_COLORARG2] & 0x3Fu);
+         pkey.st[s].color_arg0 = (uint8_t)(dev->tss[s][D3DDDITSS_COLORARG0] & 0x3Fu);
+         UINT aop = dev->tss[s][D3DDDITSS_ALPHAOP];
+         pkey.st[s].alpha_op = (uint8_t)((aop ? aop : D3DTOP_DISABLE) & 0xFFu);
+         pkey.st[s].alpha_arg1 = (uint8_t)(dev->tss[s][D3DDDITSS_ALPHAARG1] & 0x3Fu);
+         pkey.st[s].alpha_arg2 = (uint8_t)(dev->tss[s][D3DDDITSS_ALPHAARG2] & 0x3Fu);
+         pkey.st[s].alpha_arg0 = (uint8_t)(dev->tss[s][D3DDDITSS_ALPHAARG0] & 0x3Fu);
+         pkey.st[s].texcoord_idx = (uint8_t)(dev->tss[s][D3DDDITSS_TEXCOORDINDEX] & 7u);
+         pkey.st[s].result_arg = (dev->tss[s][D3DDDITSS_RESULTARG] == D3DTA_TEMP) ? 1u : 0u;
+      }
+      ps = D3D9GetFfpPs(dev, pkey);
    }
    *out_vs = vs;
    *out_ps = ps;
@@ -1228,8 +1588,14 @@ D3D9SetRenderState(HANDLE hDevice, const D3DDDIARG_RENDERSTATE *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    UINT st = (UINT)pData->State;
    if (st < D3D9_MAX_RS) {
+      if (dev->recording_sb) {
+         dev->recording_sb->has_rs[st] = true;
+         dev->recording_sb->rs[st] = pData->Value;
+         return S_OK;
+      }
       if (dev->rs[st] != pData->Value) {
          dev->rs[st] = pData->Value;
          switch (st) {
@@ -1277,6 +1643,10 @@ D3D9SetRenderState(HANDLE hDevice, const D3DDDIARG_RENDERSTATE *pData)
          case D3DDDIRS_SRGBWRITEENABLE:
             dev->fb_dirty = true;
             break;
+         case D3DDDIRS_TEXTUREFACTOR:
+            D3D9UnpackColor(pData->Value, dev->ps_cb[D3D9_CB_AUX_BASE + 1]);
+            dev->ps_cb_dirty = true;
+            break;
          default:
             break;
          }
@@ -1290,33 +1660,63 @@ D3D9SetTextureStageState(HANDLE hDevice, const D3DDDIARG_TEXTURESTAGESTATE *pDat
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
 
    UINT stage = pData->Stage;
    UINT st = (UINT)pData->State;
 
+   auto apply_samp = [&](D3D9SamplerState &ss, bool *dirty_tex) -> bool {
+      switch (st) {
+      case D3DDDITSS_ADDRESSU:      ss.addr_u = pData->Value; return true;
+      case D3DDDITSS_ADDRESSV:      ss.addr_v = pData->Value; return true;
+      case D3DDDITSS_ADDRESSW:      ss.addr_w = pData->Value; return true;
+      case D3DDDITSS_BORDERCOLOR:   ss.border_color = pData->Value; return true;
+      case D3DDDITSS_MAGFILTER:     ss.mag_filter = pData->Value; return true;
+      case D3DDDITSS_MINFILTER:     ss.min_filter = pData->Value; return true;
+      case D3DDDITSS_MIPFILTER:     ss.mip_filter = pData->Value; return true;
+      case D3DDDITSS_MIPMAPLODBIAS: memcpy(&ss.mip_lod_bias, &pData->Value, 4); return true;
+      case D3DDDITSS_MAXMIPLEVEL:   ss.max_mip_level = pData->Value; return true;
+      case D3DDDITSS_MAXANISOTROPY: ss.max_aniso = pData->Value; return true;
+      case D3DDDITSS_SRGBTEXTURE:   ss.srgb_tex = pData->Value; if (dirty_tex) *dirty_tex = true; return true;
+      default: return false;
+      }
+   };
+
+   if (dev->recording_sb) {
+      if (stage < D3D9_MAX_SAMPLERS) {
+         if (!dev->recording_sb->has_samp[stage])
+            dev->recording_sb->samp[stage] = dev->samp[stage];
+         if (apply_samp(dev->recording_sb->samp[stage], NULL))
+            dev->recording_sb->has_samp[stage] = true;
+      } else if (stage >= 257u && stage < 257u + D3D9_MAX_VS_SAMPLERS) {
+         UINT vs = stage - 257u;
+         if (!dev->recording_sb->has_vs_samp[vs])
+            dev->recording_sb->vs_samp[vs] = dev->vs_samp[vs];
+         if (apply_samp(dev->recording_sb->vs_samp[vs], NULL))
+            dev->recording_sb->has_vs_samp[vs] = true;
+      }
+      if (stage < 8 && st < 36) {
+         dev->recording_sb->has_tss[stage][st] = true;
+         dev->recording_sb->tss[stage][st] = pData->Value;
+      }
+      return S_OK;
+   }
+
    /* In WDDM D3D9 DDI, sampler states arrive via SetTextureStageState! */
    if (stage < D3D9_MAX_SAMPLERS) {
-      D3D9SamplerState &ss = dev->samp[stage];
-      bool s_changed = true;
-      switch (st) {
-      case D3DDDITSS_ADDRESSU:      ss.addr_u = pData->Value; break;
-      case D3DDDITSS_ADDRESSV:      ss.addr_v = pData->Value; break;
-      case D3DDDITSS_ADDRESSW:      ss.addr_w = pData->Value; break;
-      case D3DDDITSS_BORDERCOLOR:   ss.border_color = pData->Value; break;
-      case D3DDDITSS_MAGFILTER:     ss.mag_filter = pData->Value; break;
-      case D3DDDITSS_MINFILTER:     ss.min_filter = pData->Value; break;
-      case D3DDDITSS_MIPFILTER:     ss.mip_filter = pData->Value; break;
-      case D3DDDITSS_MIPMAPLODBIAS: memcpy(&ss.mip_lod_bias, &pData->Value, 4); break;
-      case D3DDDITSS_MAXMIPLEVEL:   ss.max_mip_level = pData->Value; break;
-      case D3DDDITSS_MAXANISOTROPY: ss.max_aniso = pData->Value; break;
-      case D3DDDITSS_SRGBTEXTURE:   ss.srgb_tex = pData->Value; dev->tex_dirty = true; break;
-      default:                      s_changed = false; break;
-      }
-      if (s_changed)
+      if (apply_samp(dev->samp[stage], &dev->tex_dirty))
          dev->samp_dirty = true;
+   } else if (stage >= 257u && stage < 257u + D3D9_MAX_VS_SAMPLERS) {
+      if (apply_samp(dev->vs_samp[stage - 257u], &dev->vs_tex_dirty))
+         dev->vs_samp_dirty = true;
    }
-   if (stage < 8 && st < 36)
+   if (stage < 8 && st < 36) {
       dev->tss[stage][st] = pData->Value;
+      if (stage < D3D9_FFP_PS_MAX_STAGES && st == D3DDDITSS_CONSTANT) {
+         D3D9UnpackColor(pData->Value, dev->ps_cb[D3D9_CB_AUX_BASE + 2 + stage]);
+         dev->ps_cb_dirty = true;
+      }
+   }
    return S_OK;
 }
 
@@ -1325,9 +1725,23 @@ D3D9SetTexture(HANDLE hDevice, UINT Stage, HANDLE hTexture)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
+   if (dev->recording_sb) {
+      if (Stage < D3D9_MAX_SAMPLERS) {
+         dev->recording_sb->has_tex[Stage] = true;
+         dev->recording_sb->tex[Stage] = (D3D9Resource *)hTexture;
+      } else if (Stage >= 257u && Stage < 257u + D3D9_MAX_VS_SAMPLERS) {
+         dev->recording_sb->has_vs_tex[Stage - 257u] = true;
+         dev->recording_sb->vs_tex[Stage - 257u] = (D3D9Resource *)hTexture;
+      }
+      return S_OK;
+   }
    if (Stage < D3D9_MAX_SAMPLERS) {
       dev->tex[Stage] = (D3D9Resource *)hTexture;
       dev->tex_dirty = true;
+   } else if (Stage >= 257u && Stage < 257u + D3D9_MAX_VS_SAMPLERS) {
+      dev->vs_tex[Stage - 257u] = (D3D9Resource *)hTexture;
+      dev->vs_tex_dirty = true;
    }
    return S_OK;
 }
@@ -1337,18 +1751,31 @@ D3D9SetRenderTarget(HANDLE hDevice, const D3DDDIARG_SETRENDERTARGET *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    if (pData->RenderTargetIndex < D3D9_MAX_RTS) {
       dev->rt[pData->RenderTargetIndex] = (D3D9Resource *)pData->hRenderTarget;
       dev->rt_subres[pData->RenderTargetIndex] = pData->SubResourceIndex;
       dev->fb_dirty = true;
-      /* D3D9 resets viewport to RT0 size when RT0 changes */
-      if (pData->RenderTargetIndex == 0 && dev->rt[0] && dev->rt[0]->resource) {
-         UINT lvl = pData->SubResourceIndex % dev->rt[0]->mip_levels;
+      /* D3D9 resets viewport to RT0 size when RT0 changes; only initialize
+       * scissor rect if it has never been set yet (do not clobber app scissor). */
+      if (pData->RenderTargetIndex == 0 && dev->rt[0]) {
+         UINT lvl = pData->SubResourceIndex % (dev->rt[0]->mip_levels ? dev->rt[0]->mip_levels : 1u);
+         UINT w0 = dev->rt[0]->resource ? dev->rt[0]->resource->width0 : dev->rt[0]->width;
+         UINT h0 = dev->rt[0]->resource ? dev->rt[0]->resource->height0 : dev->rt[0]->height;
+         UINT vpW = u_minify(w0, lvl);
+         UINT vpH = u_minify(h0, lvl);
          dev->vp.X = 0;
          dev->vp.Y = 0;
-         dev->vp.Width = u_minify(dev->rt[0]->resource->width0, lvl);
-         dev->vp.Height = u_minify(dev->rt[0]->resource->height0, lvl);
+         dev->vp.Width = vpW;
+         dev->vp.Height = vpH;
          dev->vp_dirty = true;
+         if (dev->scissor.right == 0 && dev->scissor.bottom == 0) {
+            dev->scissor.left = 0;
+            dev->scissor.top = 0;
+            dev->scissor.right = (LONG)vpW;
+            dev->scissor.bottom = (LONG)vpH;
+            dev->scissor_dirty = true;
+         }
       }
    }
    return S_OK;
@@ -1359,6 +1786,7 @@ D3D9SetDepthStencil(HANDLE hDevice, const D3DDDIARG_SETDEPTHSTENCIL *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    dev->ds = (D3D9Resource *)pData->hZBuffer;
    dev->fb_dirty = true;
    dev->dsa_dirty = true;
@@ -1370,6 +1798,12 @@ D3D9SetViewport(HANDLE hDevice, const D3DDDIARG_VIEWPORTINFO *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
+   if (dev->recording_sb) {
+      dev->recording_sb->has_vp = true;
+      dev->recording_sb->vp = *pData;
+      return S_OK;
+   }
    dev->vp = *pData;
    dev->vp_dirty = true;
    return S_OK;
@@ -1380,6 +1814,12 @@ D3D9SetZRange(HANDLE hDevice, const D3DDDIARG_ZRANGE *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
+   if (dev->recording_sb) {
+      dev->recording_sb->has_zrange = true;
+      dev->recording_sb->zrange = *pData;
+      return S_OK;
+   }
    dev->zrange = *pData;
    dev->vp_dirty = true;
    return S_OK;
@@ -1390,6 +1830,12 @@ D3D9SetScissorRect(HANDLE hDevice, const RECT *pRect)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pRect) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
+   if (dev->recording_sb) {
+      dev->recording_sb->has_scissor = true;
+      dev->recording_sb->scissor = *pRect;
+      return S_OK;
+   }
    dev->scissor = *pRect;
    dev->scissor_dirty = true;
    return S_OK;
@@ -1400,6 +1846,22 @@ D3D9SetTransform(HANDLE hDevice, const D3DDDIARG_SETTRANSFORM *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
+   if (dev->recording_sb) {
+      if (!dev->recording_sb->has_mat) {
+         memcpy(dev->recording_sb->mat_world, dev->mat_world, 64);
+         memcpy(dev->recording_sb->mat_view, dev->mat_view, 64);
+         memcpy(dev->recording_sb->mat_proj, dev->mat_proj, 64);
+         dev->recording_sb->has_mat = true;
+      }
+      if (pData->TransformType == D3DTS_VIEW)
+         memcpy(dev->recording_sb->mat_view, &pData->Matrix, 64);
+      else if (pData->TransformType == D3DTS_PROJECTION)
+         memcpy(dev->recording_sb->mat_proj, &pData->Matrix, 64);
+      else if (pData->TransformType == D3DTS_WORLD)
+         memcpy(dev->recording_sb->mat_world, &pData->Matrix, 64);
+      return S_OK;
+   }
    if (pData->TransformType == D3DTS_VIEW) {
       memcpy(dev->mat_view, &pData->Matrix, 64);
       dev->mat_dirty = true;
@@ -1418,6 +1880,7 @@ D3D9MultiplyTransform(HANDLE hDevice, const D3DDDIARG_MULTIPLYTRANSFORM *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    float m[16];
    memcpy(m, &pData->Matrix, 64);
    if (pData->TransformType == D3DTS_VIEW) {
@@ -1448,6 +1911,8 @@ D3D9CreateResourceCommon(D3D9Device *dev,
 {
    if (!dev || !pSurfList || SurfCount == 0 || !pInOutResource)
       return E_INVALIDARG;
+
+   D3D9DevLock guard(&dev->dev_lock);
 
    HANDLE rtRes = *pInOutResource;
    D3D9Resource *res = (D3D9Resource *)calloc(1, sizeof(*res));
@@ -1482,11 +1947,13 @@ D3D9CreateResourceCommon(D3D9Device *dev,
       res->mip_levels = 1;
 
    res->transfers = (struct pipe_transfer **)calloc(SurfCount, sizeof(struct pipe_transfer *));
+   res->async_transfers = (struct pipe_transfer **)calloc(SurfCount, sizeof(struct pipe_transfer *));
    res->staging = (struct pipe_resource **)calloc(SurfCount, sizeof(struct pipe_resource *));
    res->staging_box = (struct pipe_box *)calloc(SurfCount, sizeof(struct pipe_box));
    res->staging_dirty = (bool *)calloc(SurfCount, sizeof(bool));
-   if (!res->transfers || !res->staging || !res->staging_box || !res->staging_dirty) {
+   if (!res->transfers || !res->async_transfers || !res->staging || !res->staging_box || !res->staging_dirty) {
       free(res->transfers);
+      free(res->async_transfers);
       free(res->staging);
       free(res->staging_box);
       free(res->staging_dirty);
@@ -1503,7 +1970,7 @@ D3D9CreateResourceCommon(D3D9Device *dev,
       res->sys_slice_pitch = (UINT *)calloc(SurfCount, sizeof(UINT));
       if (!res->sys_mem || !res->sys_pitch || !res->sys_slice_pitch) {
          free(res->sys_mem); free(res->sys_pitch); free(res->sys_slice_pitch);
-         free(res->transfers); free(res->staging); free(res->staging_box); free(res->staging_dirty); free(res);
+         free(res->transfers); free(res->async_transfers); free(res->staging); free(res->staging_box); free(res->staging_dirty); free(res);
          return E_OUTOFMEMORY;
       }
       for (UINT i = 0; i < SurfCount; ++i) {
@@ -1511,9 +1978,19 @@ D3D9CreateResourceCommon(D3D9Device *dev,
          res->sys_pitch[i] = pSurfList[i].SysMemPitch;
          res->sys_slice_pitch[i] = pSurfList[i].SysMemSlicePitch;
       }
+      D3D9LinkResource(dev, res);
       *pInOutResource = (HANDLE)res;
       D3D9_LOG("CreateSysMem %ux%u fmt=%u surfs=%u p0=%p pitch=%u\n",
                res->width, res->height, (UINT)Format, SurfCount, res->sys_mem[0], res->sys_pitch[0]);
+      return S_OK;
+   }
+
+   /* Handle FOURCC 'NULL' dummy render target (depth-only shadow map passes) */
+   if (Format == kFmtNULL) {
+      res->is_null_rt = true;
+      res->pipe_fmt = PIPE_FORMAT_B8G8R8A8_UNORM;
+      D3D9LinkResource(dev, res);
+      *pInOutResource = (HANDLE)res;
       return S_OK;
    }
 
@@ -1524,9 +2001,10 @@ D3D9CreateResourceCommon(D3D9Device *dev,
       res->yuv_size = (Format == kFmtNV12) ? (res->yuv_pitch * res->height * 3u / 2u) : (res->yuv_pitch * res->height);
       res->yuv_mem = (uint8_t *)calloc(1, res->yuv_size ? res->yuv_size : 64u);
       if (!res->yuv_mem) {
-         free(res->transfers); free(res->staging); free(res->staging_box); free(res->staging_dirty); free(res);
+         free(res->transfers); free(res->async_transfers); free(res->staging); free(res->staging_box); free(res->staging_dirty); free(res);
          return E_OUTOFMEMORY;
       }
+      D3D9LinkResource(dev, res);
       *pInOutResource = (HANDLE)res;
       return S_OK;
    }
@@ -1534,7 +2012,7 @@ D3D9CreateResourceCommon(D3D9Device *dev,
    enum pipe_format pf = D3D9FormatToPipe(Format, false, NULL, NULL, NULL);
    if (pf == PIPE_FORMAT_NONE) {
       D3D9_LOG("Unsupported CreateResource format=%u flags=0x%x\n", (UINT)Format, Flags.Value);
-      free(res->transfers); free(res->staging); free(res->staging_box); free(res->staging_dirty); free(res);
+      free(res->transfers); free(res->async_transfers); free(res->staging); free(res->staging_box); free(res->staging_dirty); free(res);
       return E_INVALIDARG;
    }
    res->pipe_fmt = pf;
@@ -1563,7 +2041,7 @@ D3D9CreateResourceCommon(D3D9Device *dev,
       tmpl.array_size = res->is_cube ? 6u : 1u;
       tmpl.last_level = res->mip_levels - 1u;
       tmpl.usage = (Pool == D3DDDIPOOL_SYSTEMMEM || Pool == D3DDDIPOOL_STAGINGMEM) ? PIPE_USAGE_STAGING :
-                   (Flags.Dynamic ? PIPE_USAGE_DYNAMIC : PIPE_USAGE_DEFAULT);
+                   (Flags.Dynamic ? PIPE_USAGE_STREAM : PIPE_USAGE_DEFAULT);
       if (Flags.ZBuffer || util_format_is_depth_or_stencil(pf)) {
          tmpl.bind |= PIPE_BIND_DEPTH_STENCIL;
          if (Flags.Texture)
@@ -1573,6 +2051,8 @@ D3D9CreateResourceCommon(D3D9Device *dev,
             tmpl.bind |= PIPE_BIND_RENDER_TARGET;
          if (Flags.Texture || !Flags.ZBuffer)
             tmpl.bind |= PIPE_BIND_SAMPLER_VIEW;
+         if (Flags.Dynamic)
+            tmpl.bind |= PIPE_BIND_LINEAR;
       }
 
       uint32_t bgra_resv = 0;
@@ -1647,7 +2127,7 @@ D3D9CreateResourceCommon(D3D9Device *dev,
    }
 
    if (!res->resource) {
-      free(res->transfers); free(res->staging); free(res->staging_box); free(res->staging_dirty); free(res);
+      free(res->transfers); free(res->async_transfers); free(res->staging); free(res->staging_box); free(res->staging_dirty); free(res);
       return E_OUTOFMEMORY;
    }
 
@@ -1676,6 +2156,7 @@ D3D9CreateResourceCommon(D3D9Device *dev,
       }
    }
 
+   D3D9LinkResource(dev, res);
    *pInOutResource = (HANDLE)res;
    return S_OK;
 }
@@ -1708,6 +2189,7 @@ D3D9OpenResource(HANDLE hDevice, D3DDDIARG_OPENRESOURCE *pOpen)
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pOpen || pOpen->NumAllocations != 1 || !pOpen->pOpenAllocationInfo2)
       return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
 
    const D3DDDI_OPENALLOCATIONINFO2 *a = pOpen->pOpenAllocationInfo2;
    if (!a->hAllocation || !a->pPrivateDriverData)
@@ -1734,12 +2216,13 @@ D3D9OpenResource(HANDLE hDevice, D3DDDIARG_OPENRESOURCE *pOpen)
    D3D9Resource *res = (D3D9Resource *)calloc(1, sizeof(*res));
    if (!res) return E_OUTOFMEMORY;
    res->transfers = (struct pipe_transfer **)calloc(1, sizeof(struct pipe_transfer *));
+   res->async_transfers = (struct pipe_transfer **)calloc(1, sizeof(struct pipe_transfer *));
    res->staging = (struct pipe_resource **)calloc(1, sizeof(struct pipe_resource *));
    res->staging_box = (struct pipe_box *)calloc(1, sizeof(struct pipe_box));
    res->staging_dirty = (bool *)calloc(1, sizeof(bool));
    res->shared_release = (D3D9SharedRelease *)malloc(sizeof(D3D9SharedRelease));
-   if (!res->transfers || !res->staging || !res->staging_box || !res->staging_dirty || !res->shared_release) {
-      free(res->transfers); free(res->staging); free(res->staging_box); free(res->staging_dirty);
+   if (!res->transfers || !res->async_transfers || !res->staging || !res->staging_box || !res->staging_dirty || !res->shared_release) {
+      free(res->transfers); free(res->async_transfers); free(res->staging); free(res->staging_box); free(res->staging_dirty);
       free(res->shared_release); free(res);
       return E_OUTOFMEMORY;
    }
@@ -1758,7 +2241,7 @@ D3D9OpenResource(HANDLE hDevice, D3DDDIARG_OPENRESOURCE *pOpen)
 
    res->resource = D3D9ImportRuntimeBgra(dev, a->hAllocation, &tmpl, desc);
    if (!res->resource) {
-      free(res->transfers); free(res->staging); free(res->staging_box); free(res->staging_dirty);
+      free(res->transfers); free(res->async_transfers); free(res->staging); free(res->staging_box); free(res->staging_dirty);
       free(res->shared_release); free(res);
       return E_OUTOFMEMORY;
    }
@@ -1775,6 +2258,7 @@ D3D9OpenResource(HANDLE hDevice, D3DDDIARG_OPENRESOURCE *pOpen)
    res->is_primary = is_primary;
    res->runtime_allocation = a->hAllocation;
 
+   D3D9LinkResource(dev, res);
    pOpen->hResource = (HANDLE)res;
    return S_OK;
 }
@@ -1785,6 +2269,7 @@ D3D9DestroyResource(HANDLE hDevice, HANDLE hResource)
    D3D9Device *dev = (D3D9Device *)hDevice;
    D3D9Resource *res = (D3D9Resource *)hResource;
    if (!dev || !res) return S_OK;
+   D3D9DevLock guard(&dev->dev_lock);
 
    /* Unbind if currently bound */
    for (UINT i = 0; i < D3D9_MAX_RTS; ++i) {
@@ -1794,23 +2279,65 @@ D3D9DestroyResource(HANDLE hDevice, HANDLE hResource)
    for (UINT i = 0; i < D3D9_MAX_SAMPLERS; ++i) {
       if (dev->tex[i] == res) { dev->tex[i] = NULL; dev->tex_dirty = true; }
    }
+   for (UINT i = 0; i < D3D9_MAX_VS_SAMPLERS; ++i) {
+      if (dev->vs_tex[i] == res) { dev->vs_tex[i] = NULL; dev->vs_tex_dirty = true; }
+   }
    for (UINT i = 0; i < D3D9_MAX_STREAMS; ++i) {
       if (dev->streams[i].vb == res) dev->streams[i].vb = NULL;
    }
    if (dev->ib == res) dev->ib = NULL;
 
-   if (res->sv)
-      pipe_sampler_view_reference(&res->sv, NULL);
-
-   for (UINT i = 0; i < res->surf_count; ++i) {
-      if (res->transfers && res->transfers[i]) {
-         if (res->is_buffer) pipe_buffer_unmap(dev->pipe, res->transfers[i]);
-         else pipe_texture_unmap(dev->pipe, res->transfers[i]);
-         res->transfers[i] = NULL;
-      }
-      if (res->staging && res->staging[i])
-         pipe_resource_reference(&res->staging[i], NULL);
+   /* Scrub references inside recorded stateblocks to prevent dangling pointers */
+   for (D3D9StateBlock *sb = dev->sb_list; sb; sb = sb->next) {
+      for (UINT i = 0; i < D3D9_MAX_SAMPLERS; ++i)
+         if (sb->tex[i] == res) sb->tex[i] = NULL;
+      for (UINT i = 0; i < D3D9_MAX_VS_SAMPLERS; ++i)
+         if (sb->vs_tex[i] == res) sb->vs_tex[i] = NULL;
+      for (UINT i = 0; i < D3D9_MAX_STREAMS; ++i)
+         if (sb->streams[i].vb == res) sb->streams[i].vb = NULL;
+      if (sb->ib == res) sb->ib = NULL;
    }
+
+   /* If sampler view was bound in Gallium, unbind before releasing sv */
+   if (res->owner_dev == dev && dev->pipe) {
+      if (res->sv) {
+         if (dev->bound_fs_views > 0) {
+            dev->pipe->set_sampler_views(dev->pipe, MESA_SHADER_FRAGMENT, 0, 0, dev->bound_fs_views, NULL);
+            dev->bound_fs_views = 0;
+            dev->tex_dirty = true;
+         }
+         if (dev->bound_vs_views > 0) {
+            dev->pipe->set_sampler_views(dev->pipe, MESA_SHADER_VERTEX, 0, 0, dev->bound_vs_views, NULL);
+            dev->bound_vs_views = 0;
+            dev->vs_tex_dirty = true;
+         }
+         pipe_sampler_view_reference(&res->sv, NULL);
+      }
+
+      for (UINT i = 0; i < res->surf_count; ++i) {
+         if (res->transfers && res->transfers[i]) {
+            if (res->is_buffer) pipe_buffer_unmap(dev->pipe, res->transfers[i]);
+            else pipe_texture_unmap(dev->pipe, res->transfers[i]);
+            res->transfers[i] = NULL;
+         }
+         if (res->async_transfers && res->async_transfers[i]) {
+            if (res->is_buffer) pipe_buffer_unmap(dev->pipe, res->async_transfers[i]);
+            else pipe_texture_unmap(dev->pipe, res->async_transfers[i]);
+            res->async_transfers[i] = NULL;
+         }
+         if (res->staging && res->staging[i])
+            pipe_resource_reference(&res->staging[i], NULL);
+      }
+      D3D9UnlinkResource(dev, res);
+   }
+
+   while (res->rename_cookies) {
+      D3D9RenameCookie *ck = res->rename_cookies;
+      res->rename_cookies = ck->next;
+      pipe_resource_reference(&ck->new_resource, NULL);
+      free(ck);
+   }
+   res->latest_async_res = NULL;
 
    if (res->is_runtime_bgra && res->shared_release) {
       D3D9SharedRelease *entry = res->shared_release;
@@ -1832,6 +2359,7 @@ D3D9DestroyResource(HANDLE hDevice, HANDLE hResource)
    free(res->sys_pitch);
    free(res->sys_slice_pitch);
    free(res->transfers);
+   free(res->async_transfers);
    free(res->staging);
    free(res->staging_box);
    free(res->staging_dirty);
@@ -1839,40 +2367,115 @@ D3D9DestroyResource(HANDLE hDevice, HANDLE hResource)
    return S_OK;
 }
 
-/* ---- Lock / Unlock (with seamless staging fallback for runtime BGRA) ---- */
+/* ---- Lock / Unlock (with seamless staging fallback & WDDM LockAsync/Rename) ---- */
+
+static struct pipe_resource *
+D3D9CreateMatchingPipeResource(D3D9Device *dev, const struct pipe_resource *src)
+{
+   if (!dev || !dev->pipe || !src)
+      return NULL;
+   struct pipe_resource tmpl = {};
+   tmpl.target = src->target;
+   tmpl.format = src->format;
+   tmpl.width0 = src->width0;
+   tmpl.height0 = src->height0;
+   tmpl.depth0 = src->depth0;
+   tmpl.array_size = src->array_size;
+   tmpl.last_level = src->last_level;
+   tmpl.nr_samples = src->nr_samples;
+   tmpl.nr_storage_samples = src->nr_storage_samples;
+   tmpl.usage = src->usage;
+   tmpl.bind = src->bind & ~PIPE_BIND_SHARED;
+   tmpl.flags = src->flags;
+   return dev->pipe->screen->resource_create(dev->pipe->screen, &tmpl);
+}
+
+static HRESULT
+D3D9LockSysMem(D3D9Resource *res, UINT sub,
+               bool range_valid, D3DDDIRANGE range,
+               bool area_valid, RECT area,
+               bool box_valid, D3DDDIBOX dbox,
+               bool notify_only,
+               VOID **out_ptr, UINT *out_pitch, UINT *out_slice)
+{
+   if (notify_only)
+      return S_OK;
+   uint8_t *base = (uint8_t *)res->sys_mem[sub];
+   UINT pitch = res->sys_pitch[sub];
+   UINT slice = res->sys_slice_pitch[sub];
+   if (res->is_buffer) {
+      if (range_valid && range.Offset < res->width)
+         base += range.Offset;
+   } else {
+      enum pipe_format pf = res->pipe_fmt;
+      UINT bw = (pf != PIPE_FORMAT_NONE) ? util_format_get_blockwidth(pf) : 1u;
+      UINT bh = (pf != PIPE_FORMAT_NONE) ? util_format_get_blockheight(pf) : 1u;
+      UINT bs = (pf != PIPE_FORMAT_NONE) ? util_format_get_blocksize(pf) : 4u;
+      UINT lvl = sub % (res->mip_levels ? res->mip_levels : 1u);
+      if (!pitch && pf != PIPE_FORMAT_NONE)
+         pitch = util_format_get_stride(pf, u_minify(res->width, lvl));
+      if (!slice && pf != PIPE_FORMAT_NONE)
+         slice = util_format_get_2d_size(pf, pitch, u_minify(res->height, lvl));
+      if (area_valid && area.right > area.left && area.bottom > area.top) {
+         base += ((size_t)(UINT)area.top / bh) * pitch + ((size_t)(UINT)area.left / bw) * bs;
+      } else if (box_valid && dbox.Right > dbox.Left && dbox.Bottom > dbox.Top && dbox.Back > dbox.Front) {
+         base += (size_t)dbox.Front * slice +
+                 ((size_t)dbox.Top / bh) * pitch + ((size_t)dbox.Left / bw) * bs;
+      }
+   }
+   *out_ptr = base;
+   if (out_pitch) *out_pitch = pitch;
+   if (out_slice) *out_slice = slice;
+   return S_OK;
+}
 
 static HRESULT
 D3D9LockCommon(D3D9Device *dev, HANDLE hResource, UINT sub,
                bool range_valid, D3DDDIRANGE range,
                bool area_valid, RECT area,
                bool box_valid, D3DDDIBOX dbox,
-               bool read_only, bool discard, bool no_overwrite,
+               bool read_only, bool discard, bool no_overwrite, bool notify_only,
                VOID **out_ptr, UINT *out_pitch, UINT *out_slice)
 {
    D3D9Resource *res = (D3D9Resource *)hResource;
    if (!dev || !res || sub >= res->surf_count || !out_ptr)
       return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
 
    if (res->is_yuv_sysmem) {
-      *out_ptr = res->yuv_mem;
-      if (out_pitch) *out_pitch = res->yuv_pitch;
-      if (out_slice) *out_slice = res->yuv_size;
+      if (!notify_only) {
+         *out_ptr = res->yuv_mem;
+         if (out_pitch) *out_pitch = res->yuv_pitch;
+         if (out_slice) *out_slice = res->yuv_size;
+      }
       return S_OK;
    }
 
    if (res->has_sysmem && res->sys_mem && res->sys_mem[sub]) {
-      *out_ptr = res->sys_mem[sub];
-      if (out_pitch) *out_pitch = res->sys_pitch[sub];
-      if (out_slice) *out_slice = res->sys_slice_pitch[sub];
-      return S_OK;
+      return D3D9LockSysMem(res, sub, range_valid, range, area_valid, area,
+                            box_valid, dbox, notify_only, out_ptr, out_pitch, out_slice);
    }
+
+   if (notify_only)
+      return S_OK;
 
    if (!res->resource)
       return E_INVALIDARG;
 
+   /* Clean up any leaked prior transfer on this subresource before re-mapping */
+   if (res->transfers[sub]) {
+      if (res->is_buffer) pipe_buffer_unmap(dev->pipe, res->transfers[sub]);
+      else pipe_texture_unmap(dev->pipe, res->transfers[sub]);
+      res->transfers[sub] = NULL;
+   }
+   if (res->staging[sub]) {
+      pipe_resource_reference(&res->staging[sub], NULL);
+      res->staging_dirty[sub] = false;
+   }
+
    unsigned usage = read_only ? PIPE_MAP_READ : (PIPE_MAP_READ | PIPE_MAP_WRITE);
    if (discard && !read_only)
-      usage = PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE;
+      usage = PIPE_MAP_WRITE | ((res->is_buffer || res->surf_count == 1u) ? PIPE_MAP_DISCARD_WHOLE_RESOURCE : PIPE_MAP_DISCARD_RANGE);
    else if (no_overwrite && !read_only)
       usage = PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED;
 
@@ -1969,6 +2572,7 @@ D3D9UnlockCommon(D3D9Device *dev, HANDLE hResource, UINT sub)
    D3D9Resource *res = (D3D9Resource *)hResource;
    if (!dev || !res || sub >= res->surf_count)
       return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    if (res->is_yuv_sysmem || res->has_sysmem)
       return S_OK;
 
@@ -2003,8 +2607,8 @@ D3D9Lock(HANDLE hDevice, D3DDDIARG_LOCK *pData)
                          pData->Flags.RangeValid != 0, pData->Range,
                          pData->Flags.AreaValid != 0, pData->Area,
                          pData->Flags.BoxValid != 0, pData->Box,
-                         false, pData->Flags.Discard != 0,
-                         pData->Flags.NoOverwrite != 0,
+                         pData->Flags.ReadOnly != 0, pData->Flags.Discard != 0,
+                         pData->Flags.NoOverwrite != 0, pData->Flags.NotifyOnly != 0,
                          &pData->pSurfData, &pData->Pitch, &pData->SlicePitch);
 }
 
@@ -2012,34 +2616,268 @@ static HRESULT APIENTRY
 D3D9Unlock(HANDLE hDevice, const D3DDDIARG_UNLOCK *pData)
 {
    if (!pData) return E_INVALIDARG;
+   if (pData->Flags.NotifyOnly) return S_OK;
    return D3D9UnlockCommon((D3D9Device *)hDevice, pData->hResource, pData->SubResourceIndex);
 }
 
 static HRESULT APIENTRY
 D3D9LockAsync(HANDLE hDevice, D3DDDIARG_LOCKASYNC *pData)
 {
-   if (!pData) return E_INVALIDARG;
+   D3D9Device *dev = (D3D9Device *)hDevice;
+   if (!dev || !pData) return E_INVALIDARG;
+   D3D9Resource *res = (D3D9Resource *)pData->hResource;
+   UINT sub = pData->SubResourceIndex;
+   if (!res || sub >= res->surf_count) return E_INVALIDARG;
+
    pData->hCookie = NULL;
-   return D3D9LockCommon((D3D9Device *)hDevice, pData->hResource, pData->SubResourceIndex,
-                         pData->Flags.RangeValid != 0, pData->Range,
-                         pData->Flags.AreaValid != 0, pData->Area,
-                         pData->Flags.BoxValid != 0, pData->Box,
-                         false, pData->Flags.Discard != 0,
-                         pData->Flags.NoOverwrite != 0,
-                         &pData->pSurfData, &pData->Pitch, &pData->SlicePitch);
+   if (pData->Flags.NotifyOnly)
+      return S_OK;
+
+   D3D9DevLock guard(&dev->dev_lock);
+
+   if (res->is_yuv_sysmem) {
+      pData->pSurfData = res->yuv_mem;
+      pData->Pitch = res->yuv_pitch;
+      pData->SlicePitch = res->yuv_size;
+      return S_OK;
+   }
+   if (res->has_sysmem && res->sys_mem && res->sys_mem[sub]) {
+      return D3D9LockSysMem(res, sub,
+                            pData->Flags.RangeValid != 0, pData->Range,
+                            pData->Flags.AreaValid != 0, pData->Area,
+                            pData->Flags.BoxValid != 0, pData->Box,
+                            false, &pData->pSurfData, &pData->Pitch, &pData->SlicePitch);
+   }
+   if (!res->resource || res->is_runtime_bgra)
+      return D3DDDIERR_WASSTILLDRAWING;
+
+   /* If the runtime proved zero queued command-buffer references exist AND no
+    * pending renamed generation is in flight, map res->resource directly with
+    * hCookie = NULL (runtime will not invoke pfnRename). */
+   if (pData->Flags.Discard && pData->Flags.NoExistingReferences && !res->latest_async_res) {
+      return D3D9LockCommon(dev, pData->hResource, sub,
+                            pData->Flags.RangeValid != 0, pData->Range,
+                            pData->Flags.AreaValid != 0, pData->Area,
+                            pData->Flags.BoxValid != 0, pData->Box,
+                            false, true, false, false,
+                            &pData->pSurfData, &pData->Pitch, &pData->SlicePitch);
+   }
+
+   /* Clean up any leaked prior async transfer on this subresource */
+   if (res->async_transfers[sub]) {
+      if (res->is_buffer) pipe_buffer_unmap(dev->pipe, res->async_transfers[sub]);
+      else pipe_texture_unmap(dev->pipe, res->async_transfers[sub]);
+      res->async_transfers[sub] = NULL;
+   }
+
+   /* Case 1: Discard -> allocate a fresh renamed pipe_resource & return hCookie.
+    * Earlier queued draws inside d3d9.dll's command buffer still reference the
+    * previous res->resource until d3d9.dll replays pfnRename(hCookie)! */
+   if (pData->Flags.Discard && res->surf_count == 1u) {
+      struct pipe_resource *new_res = D3D9CreateMatchingPipeResource(dev, res->resource);
+      if (!new_res)
+         return D3DDDIERR_WASSTILLDRAWING;
+
+      void *p = NULL;
+      UINT pitch = 0, slice = 0;
+      if (res->is_buffer) {
+         struct pipe_box box = { 0, 0, 0, (int)new_res->width0, 1, 1 };
+         if (pData->Flags.RangeValid && pData->Range.Size > 0) {
+            box.x = (int)pData->Range.Offset;
+            box.width = (int)pData->Range.Size;
+         }
+         p = dev->pipe->buffer_map(dev->pipe, new_res, 0,
+                                   PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED,
+                                   &box, &res->async_transfers[sub]);
+         pitch = (UINT)box.width;
+         slice = (UINT)box.width;
+      } else {
+         struct pipe_box box;
+         u_box_3d(0, 0, 0, (int)res->width, (int)res->height,
+                  res->is_volume ? (int)res->depth : 1, &box);
+         if (pData->Flags.AreaValid && pData->Area.right > pData->Area.left && pData->Area.bottom > pData->Area.top) {
+            box.x = pData->Area.left;
+            box.y = pData->Area.top;
+            box.width = pData->Area.right - pData->Area.left;
+            box.height = pData->Area.bottom - pData->Area.top;
+         } else if (pData->Flags.BoxValid && pData->Box.Right > pData->Box.Left &&
+                    pData->Box.Bottom > pData->Box.Top && pData->Box.Back > pData->Box.Front) {
+            box.x = (int)pData->Box.Left;
+            box.y = (int)pData->Box.Top;
+            box.z = (int)pData->Box.Front;
+            box.width = (int)(pData->Box.Right - pData->Box.Left);
+            box.height = (int)(pData->Box.Bottom - pData->Box.Top);
+            box.depth = (int)(pData->Box.Back - pData->Box.Front);
+         }
+         p = dev->pipe->texture_map(dev->pipe, new_res, 0,
+                                    PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED,
+                                    &box, &res->async_transfers[sub]);
+         if (p && res->async_transfers[sub]) {
+            pitch = res->async_transfers[sub]->stride;
+            slice = res->async_transfers[sub]->layer_stride;
+         }
+      }
+      if (!p) {
+         pipe_resource_reference(&new_res, NULL);
+         return D3DDDIERR_WASSTILLDRAWING;
+      }
+
+      D3D9RenameCookie *ck = (D3D9RenameCookie *)calloc(1, sizeof(*ck));
+      if (!ck) {
+         if (res->async_transfers[sub]) {
+            if (res->is_buffer) pipe_buffer_unmap(dev->pipe, res->async_transfers[sub]);
+            else pipe_texture_unmap(dev->pipe, res->async_transfers[sub]);
+            res->async_transfers[sub] = NULL;
+         }
+         pipe_resource_reference(&new_res, NULL);
+         return D3DDDIERR_WASSTILLDRAWING;
+      }
+      ck->new_resource = new_res;
+      ck->sub = sub;
+      ck->next = res->rename_cookies;
+      if (res->rename_cookies) res->rename_cookies->prev = ck;
+      res->rename_cookies = ck;
+      res->latest_async_res = new_res;
+
+      pData->hCookie = (HANDLE)ck;
+      pData->pSurfData = p;
+      pData->Pitch = pitch;
+      pData->SlicePitch = slice;
+      return S_OK;
+   }
+
+   /* Case 2: NoOverwrite -> map the newest pending async generation (or current
+    * resource if none pending) unsynchronized so Discard + NoOverwrite chains
+    * always append into the same renamed buffer! */
+   if (pData->Flags.NoOverwrite) {
+      struct pipe_resource *tgt = res->latest_async_res ? res->latest_async_res : res->resource;
+      void *p = NULL;
+      UINT pitch = 0, slice = 0;
+      if (res->is_buffer) {
+         struct pipe_box box = { 0, 0, 0, (int)tgt->width0, 1, 1 };
+         if (pData->Flags.RangeValid && pData->Range.Size > 0) {
+            box.x = (int)pData->Range.Offset;
+            box.width = (int)pData->Range.Size;
+         }
+         p = dev->pipe->buffer_map(dev->pipe, tgt, 0,
+                                   PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED,
+                                   &box, &res->async_transfers[sub]);
+         pitch = (UINT)box.width;
+         slice = (UINT)box.width;
+      } else {
+         UINT level = sub % res->mip_levels;
+         UINT layer = sub / res->mip_levels;
+         struct pipe_box box;
+         u_box_3d(0, 0, (int)layer,
+                  (int)u_minify(res->width, level),
+                  (int)u_minify(res->height, level),
+                  res->is_volume ? (int)u_minify(res->depth, level) : 1, &box);
+         if (pData->Flags.AreaValid && pData->Area.right > pData->Area.left && pData->Area.bottom > pData->Area.top) {
+            box.x = pData->Area.left;
+            box.y = pData->Area.top;
+            box.width = pData->Area.right - pData->Area.left;
+            box.height = pData->Area.bottom - pData->Area.top;
+         } else if (pData->Flags.BoxValid && pData->Box.Right > pData->Box.Left &&
+                    pData->Box.Bottom > pData->Box.Top && pData->Box.Back > pData->Box.Front) {
+            box.x = (int)pData->Box.Left;
+            box.y = (int)pData->Box.Top;
+            box.z = (int)pData->Box.Front;
+            box.width = (int)(pData->Box.Right - pData->Box.Left);
+            box.height = (int)(pData->Box.Bottom - pData->Box.Top);
+            box.depth = (int)(pData->Box.Back - pData->Box.Front);
+         }
+         p = dev->pipe->texture_map(dev->pipe, tgt, level,
+                                    PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED,
+                                    &box, &res->async_transfers[sub]);
+         if (p && res->async_transfers[sub]) {
+            pitch = res->async_transfers[sub]->stride;
+            slice = res->async_transfers[sub]->layer_stride;
+         }
+      }
+      if (!p)
+         return D3DDDIERR_WASSTILLDRAWING;
+      pData->pSurfData = p;
+      pData->Pitch = pitch;
+      pData->SlicePitch = slice;
+      return S_OK;
+   }
+
+   /* Unsupported async lock mode: instruct d3d9.dll to flush and call synchronous Lock */
+   return D3DDDIERR_WASSTILLDRAWING;
 }
 
 static HRESULT APIENTRY
 D3D9UnlockAsync(HANDLE hDevice, const D3DDDIARG_UNLOCKASYNC *pData)
 {
-   if (!pData) return E_INVALIDARG;
-   return D3D9UnlockCommon((D3D9Device *)hDevice, pData->hResource, pData->SubResourceIndex);
+   D3D9Device *dev = (D3D9Device *)hDevice;
+   if (!dev || !pData) return E_INVALIDARG;
+   if (pData->Flags.NotifyOnly) return S_OK;
+   D3D9Resource *res = (D3D9Resource *)pData->hResource;
+   UINT sub = pData->SubResourceIndex;
+   if (!res || sub >= res->surf_count) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
+   if (res->is_yuv_sysmem || res->has_sysmem)
+      return S_OK;
+
+   if (res->async_transfers && res->async_transfers[sub]) {
+      if (res->is_buffer)
+         pipe_buffer_unmap(dev->pipe, res->async_transfers[sub]);
+      else
+         pipe_texture_unmap(dev->pipe, res->async_transfers[sub]);
+      res->async_transfers[sub] = NULL;
+      return S_OK;
+   }
+   return D3D9UnlockCommon(dev, pData->hResource, sub);
 }
 
 static HRESULT APIENTRY
 D3D9Rename(HANDLE hDevice, const D3DDDIARG_RENAME *pData)
 {
-   (void)hDevice; (void)pData;
+   D3D9Device *dev = (D3D9Device *)hDevice;
+   if (!dev || !pData || !pData->hResource || !pData->hCookie)
+      return S_OK;
+   D3D9DevLock guard(&dev->dev_lock);
+   D3D9Resource *res = (D3D9Resource *)pData->hResource;
+   D3D9RenameCookie *target = (D3D9RenameCookie *)pData->hCookie;
+
+   /* Verify target cookie belongs to this resource */
+   bool found = false;
+   for (D3D9RenameCookie *ck = res->rename_cookies; ck; ck = ck->next) {
+      if (ck == target) {
+         found = true;
+         break;
+      }
+   }
+   if (!found)
+      return S_OK;
+
+   if (target->prev) target->prev->next = target->next;
+   else res->rename_cookies = target->next;
+   if (target->next) target->next->prev = target->prev;
+
+   /* Drop cached sampler view so the next draw re-creates it for the renamed BO */
+   if (res->sv)
+      pipe_sampler_view_reference(&res->sv, NULL);
+
+   /* Swap in the renamed pipe_resource (old BO stays alive via batch->bos refs) */
+   pipe_resource_reference(&res->resource, NULL);
+   res->resource = target->new_resource;
+   target->new_resource = NULL;
+
+   if (res->latest_async_res == res->resource)
+      res->latest_async_res = NULL;
+
+   /* Mark pipeline state dirty if this resource is currently bound */
+   for (UINT i = 0; i < D3D9_MAX_SAMPLERS; ++i)
+      if (dev->tex[i] == res) dev->tex_dirty = true;
+   for (UINT i = 0; i < D3D9_MAX_VS_SAMPLERS; ++i)
+      if (dev->vs_tex[i] == res) dev->vs_tex_dirty = true;
+   for (UINT i = 0; i < D3D9_MAX_RTS; ++i)
+      if (dev->rt[i] == res) dev->fb_dirty = true;
+   if (dev->ds == res)
+      dev->fb_dirty = true;
+
+   free(target);
    return S_OK;
 }
 
@@ -2050,12 +2888,17 @@ D3D9Clear(HANDLE hDevice, const D3DDDIARG_CLEAR *pData, UINT NumRect, const RECT
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
 
    D3D9SyncFramebuffer(dev);
 
    unsigned buffers = 0;
-   if ((pData->Flags & D3DCLEAR_TARGET) && dev->fb.nr_cbufs > 0)
-      buffers |= PIPE_CLEAR_COLOR0;
+   if ((pData->Flags & D3DCLEAR_TARGET) && dev->fb.nr_cbufs > 0) {
+      for (unsigned i = 0; i < dev->fb.nr_cbufs && i < D3D9_MAX_RTS; ++i) {
+         if (dev->fb.cbufs[i].texture)
+            buffers |= (PIPE_CLEAR_COLOR0 << i);
+      }
+   }
    if ((pData->Flags & D3DCLEAR_ZBUFFER) && dev->fb.zsbuf.texture)
       buffers |= PIPE_CLEAR_DEPTH;
    if ((pData->Flags & D3DCLEAR_STENCIL) && dev->fb.zsbuf.texture)
@@ -2069,21 +2912,54 @@ D3D9Clear(HANDLE hDevice, const D3DDDIARG_CLEAR *pData, UINT NumRect, const RECT
    col.f[2] = ((pData->FillColor) & 0xFFu) / 255.0f;
    col.f[3] = ((pData->FillColor >> 24) & 0xFFu) / 255.0f;
 
-   if (NumRect > 0 && pRect) {
-      for (UINT i = 0; i < NumRect; ++i) {
+   /* Per D3D9 spec, Clear is clipped by the framebuffer, active viewport, and
+    * active scissor rect (when D3DRS_SCISSORTESTENABLE is TRUE). */
+   LONG clipL = 0, clipT = 0;
+   LONG clipR = (LONG)dev->fb.width;
+   LONG clipB = (LONG)dev->fb.height;
+   if (dev->vp.Width > 0 && dev->vp.Height > 0) {
+      if ((LONG)dev->vp.X > clipL) clipL = (LONG)dev->vp.X;
+      if ((LONG)dev->vp.Y > clipT) clipT = (LONG)dev->vp.Y;
+      LONG vpR = (LONG)(dev->vp.X + dev->vp.Width);
+      LONG vpB = (LONG)(dev->vp.Y + dev->vp.Height);
+      if (vpR < clipR) clipR = vpR;
+      if (vpB < clipB) clipB = vpB;
+   }
+   if (dev->rs[D3DDDIRS_SCISSORTESTENABLE]) {
+      if (dev->scissor.left > clipL) clipL = dev->scissor.left;
+      if (dev->scissor.top > clipT) clipT = dev->scissor.top;
+      if (dev->scissor.right < clipR) clipR = dev->scissor.right;
+      if (dev->scissor.bottom < clipB) clipB = dev->scissor.bottom;
+   }
+   if (clipR <= clipL || clipB <= clipT)
+      return S_OK;
+
+   auto emit_clear_rect = [&](LONG rL, LONG rT, LONG rR, LONG rB) {
+      if (rL < clipL) rL = clipL;
+      if (rT < clipT) rT = clipT;
+      if (rR > clipR) rR = clipR;
+      if (rB > clipB) rB = clipB;
+      if (rR <= rL || rB <= rT)
+         return;
+      if (rL == 0 && rT == 0 && rR == (LONG)dev->fb.width && rB == (LONG)dev->fb.height) {
+         dev->pipe->clear(dev->pipe, buffers, 0xFu, 0xFFu, NULL, &col,
+                          (double)pData->FillDepth, pData->FillStencil & 0xFFu);
+      } else {
          struct pipe_scissor_state sc = {};
-         sc.minx = pRect[i].left < 0 ? 0u : (unsigned)pRect[i].left;
-         sc.miny = pRect[i].top < 0 ? 0u : (unsigned)pRect[i].top;
-         sc.maxx = pRect[i].right < 0 ? 0u : (unsigned)pRect[i].right;
-         sc.maxy = pRect[i].bottom < 0 ? 0u : (unsigned)pRect[i].bottom;
-         if (sc.maxx > sc.minx && sc.maxy > sc.miny) {
-            dev->pipe->clear(dev->pipe, buffers, 0xFu, 0xFFu, &sc, &col,
-                             (double)pData->FillDepth, pData->FillStencil & 0xFFu);
-         }
+         sc.minx = (unsigned)rL;
+         sc.miny = (unsigned)rT;
+         sc.maxx = (unsigned)rR;
+         sc.maxy = (unsigned)rB;
+         dev->pipe->clear(dev->pipe, buffers, 0xFu, 0xFFu, &sc, &col,
+                          (double)pData->FillDepth, pData->FillStencil & 0xFFu);
       }
+   };
+
+   if (NumRect > 0 && pRect) {
+      for (UINT i = 0; i < NumRect; ++i)
+         emit_clear_rect(pRect[i].left, pRect[i].top, pRect[i].right, pRect[i].bottom);
    } else {
-      dev->pipe->clear(dev->pipe, buffers, 0xFu, 0xFFu, NULL, &col,
-                       (double)pData->FillDepth, pData->FillStencil & 0xFFu);
+      emit_clear_rect(clipL, clipT, clipR, clipB);
    }
    return S_OK;
 }
@@ -2093,6 +2969,7 @@ D3D9ColorFill(HANDLE hDevice, const D3DDDIARG_COLORFILL *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    D3D9Resource *dst = (D3D9Resource *)pData->hResource;
    if (!dst || !dst->resource) return S_OK;
 
@@ -2111,13 +2988,16 @@ D3D9ColorFill(HANDLE hDevice, const D3DDDIARG_COLORFILL *pData)
    col.f[2] = ((pData->Color) & 0xFFu) / 255.0f;
    col.f[3] = ((pData->Color >> 24) & 0xFFu) / 255.0f;
 
-   int w = pData->DstRect.right - pData->DstRect.left;
-   int h = pData->DstRect.bottom - pData->DstRect.top;
-   if (w > 0 && h > 0) {
+   LONG mw = (LONG)u_minify(dst->resource->width0, level);
+   LONG mh = (LONG)u_minify(dst->resource->height0, level);
+   LONG x0 = pData->DstRect.left < 0 ? 0 : pData->DstRect.left;
+   LONG y0 = pData->DstRect.top < 0 ? 0 : pData->DstRect.top;
+   LONG x1 = pData->DstRect.right > mw ? mw : pData->DstRect.right;
+   LONG y1 = pData->DstRect.bottom > mh ? mh : pData->DstRect.bottom;
+   if (x1 > x0 && y1 > y0) {
       dev->pipe->clear_render_target(dev->pipe, &surf, &col,
-                                     (unsigned)pData->DstRect.left,
-                                     (unsigned)pData->DstRect.top,
-                                     (unsigned)w, (unsigned)h, false);
+                                     (unsigned)x0, (unsigned)y0,
+                                     (unsigned)(x1 - x0), (unsigned)(y1 - y0), false);
    }
    return S_OK;
 }
@@ -2216,6 +3096,7 @@ D3D9Blt(HANDLE hDevice, const D3DDDIARG_BLT *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    D3D9Resource *src = (D3D9Resource *)pData->hSrcResource;
    D3D9Resource *dst = (D3D9Resource *)pData->hDstResource;
    if (!src || !dst) return S_OK;
@@ -2246,7 +3127,8 @@ D3D9Blt(HANDLE hDevice, const D3DDDIARG_BLT *pData)
       if (sw == dw && sh == dh && spf == dst->resource->format) {
          struct pipe_box dbox;
          u_box_3d(pData->DstRect.left, pData->DstRect.top, (int)dstLayer, dw, dh, 1, &dbox);
-         dev->pipe->texture_subdata(dev->pipe, dst->resource, dstLvl, PIPE_MAP_WRITE, &dbox, srcPtr, spitch, spitch * (UINT)sh);
+         UINT sslice = spitch * (((UINT)sh + bh - 1u) / bh);
+         dev->pipe->texture_subdata(dev->pipe, dst->resource, dstLvl, PIPE_MAP_WRITE, &dbox, srcPtr, spitch, sslice);
       } else {
          struct pipe_resource stmpl = {};
          stmpl.target = PIPE_TEXTURE_2D; stmpl.format = spf;
@@ -2367,6 +3249,7 @@ D3D9TexBlt(HANDLE hDevice, const D3DDDIARG_TEXBLT *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    D3D9Resource *src = (D3D9Resource *)pData->hSrcResource;
    D3D9Resource *dst = (D3D9Resource *)pData->hDstResource;
    if (!src || !dst || !dst->resource) return S_OK;
@@ -2442,6 +3325,7 @@ D3D9BufBlt(HANDLE hDevice, const D3DDDIARG_BUFFERBLT *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    D3D9Resource *src = (D3D9Resource *)pData->hSrcResource;
    D3D9Resource *dst = (D3D9Resource *)pData->hDstResource;
    if (!src || !dst || pData->SrcRange.Size == 0) return S_OK;
@@ -2480,6 +3364,7 @@ D3D9VolBlt(HANDLE hDevice, const D3DDDIARG_VOLUMEBLT *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    D3D9Resource *src = (D3D9Resource *)pData->hSrcResource;
    D3D9Resource *dst = (D3D9Resource *)pData->hDstResource;
    if (!src || !dst || !src->resource || !dst->resource) return S_OK;
@@ -2507,13 +3392,34 @@ D3D9Present(HANDLE hDevice, const D3DDDIARG_PRESENT *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
 
    D3D9Resource *src = (D3D9Resource *)pData->hSrcResource;
    D3D9Resource *dst = (D3D9Resource *)pData->hDstResource;
    if (!src || !src->resource)
       return S_OK;
 
-   /* Case 1: Windowed/DWM redirected present with explicit destination surface */
+   /* Case 1: WDDM runtime Present (windowed DWM redirection Blt or Flip).
+    * Do NOT run an unclipped full-surface pipe->blit(src -> dst) first!
+    * For windowed D3D9 Presents (Java2D/Swing/DWM), dst is the framed window
+    * redirection surface and dxgkrnl passes exact SrcRect/DstRect/pDstSubRects
+    * to KMD DxgkDdiPresent via pfnPresentCb. Also wait for pfnPresentCb on
+    * dev->hContext to finish before returning so Panfrost's separate Node-0
+    * context cannot overwrite a single-buffered COPY backbuffer mid-copy. */
+   if (src->runtime_allocation && dev->cb.pfnPresentCb && D3D9EnsureContext(dev) &&
+       (!dst || (dst->runtime_allocation && src->runtime_allocation != dst->runtime_allocation))) {
+      D3D9FlushAndOrderPresent(dev);
+      D3DDDICB_PRESENT cb = {};
+      cb.hSrcAllocation = src->runtime_allocation;
+      cb.hDstAllocation = dst ? dst->runtime_allocation : 0;
+      cb.hContext = dev->hContext;
+      HRESULT hr = dev->cb.pfnPresentCb(dev->hRTDevice, &cb);
+      if (SUCCEEDED(hr))
+         D3D9WaitPresentComplete(dev);
+      return hr;
+   }
+
+   /* Case 2: Fallback when src has no WDDM runtime allocation (or src == dst) */
    if (dst && dst->resource) {
       if (src->resource != dst->resource) {
          struct pipe_blit_info bi = {};
@@ -2532,27 +3438,14 @@ D3D9Present(HANDLE hDevice, const D3DDDIARG_PRESENT *pData)
                      ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
          dev->pipe->blit(dev->pipe, &bi);
       }
-      if (dst->runtime_allocation && dev->cb.pfnPresentCb && D3D9EnsureContext(dev)) {
-         D3D9FlushAndOrderPresent(dev);
-         D3DDDICB_PRESENT cb = {};
-         cb.hSrcAllocation = src->runtime_allocation ? src->runtime_allocation : dst->runtime_allocation;
-         cb.hDstAllocation = dst->runtime_allocation;
-         cb.hContext = dev->hContext;
-         return dev->cb.pfnPresentCb(dev->hRTDevice, &cb);
-      }
-      dev->pipe->flush(dev->pipe, NULL, 0);
+      struct pipe_fence_handle *fence = NULL;
+      dev->pipe->flush(dev->pipe, &fence, 0);
       mali_drm_flush_wddm_batch();
+      if (fence) {
+         dev->pipe->screen->fence_finish(dev->pipe->screen, dev->pipe, fence, 3000000000ull);
+         dev->pipe->screen->fence_reference(dev->pipe->screen, &fence, NULL);
+      }
       return S_OK;
-   }
-
-   /* Case 2: Direct/Flip/DWM composition present via pfnPresentCb */
-   if (src->runtime_allocation && dev->cb.pfnPresentCb && D3D9EnsureContext(dev)) {
-      D3D9FlushAndOrderPresent(dev);
-      D3DDDICB_PRESENT cb = {};
-      cb.hSrcAllocation = src->runtime_allocation;
-      cb.hDstAllocation = 0;
-      cb.hContext = dev->hContext;
-      return dev->cb.pfnPresentCb(dev->hRTDevice, &cb);
    }
 
    dev->pipe->flush(dev->pipe, NULL, 0);
@@ -2596,7 +3489,12 @@ D3D9DeleteVertexShaderDecl(HANDLE hDevice, HANDLE hShader)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    D3D9VertexDecl *decl = (D3D9VertexDecl *)hShader;
-   if (dev && dev->vdecl == decl) dev->vdecl = NULL;
+   if (dev) {
+      D3D9DevLock guard(&dev->dev_lock);
+      if (dev->vdecl == decl) dev->vdecl = NULL;
+      for (D3D9StateBlock *sb = dev->sb_list; sb; sb = sb->next)
+         if (sb->vdecl == decl) sb->vdecl = NULL;
+   }
    free(decl);
    return S_OK;
 }
@@ -2606,6 +3504,12 @@ D3D9SetVertexShaderDecl(HANDLE hDevice, HANDLE hShader)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
+   if (dev->recording_sb) {
+      dev->recording_sb->has_vdecl = true;
+      dev->recording_sb->vdecl = (D3D9VertexDecl *)hShader;
+      return S_OK;
+   }
    dev->vdecl = (D3D9VertexDecl *)hShader;
    dev->velems_dirty = true;
    return S_OK;
@@ -2626,7 +3530,10 @@ D3D9CreateVertexShaderFunc(HANDLE hDevice, D3DDDIARG_CREATEVERTEXSHADERFUNC *pDa
    }
    struct pipe_shader_state st = {};
    st.tokens = sh->info.tokens;
-   sh->pipe_handle = dev->pipe->create_vs_state(dev->pipe, &st);
+   {
+      D3D9DevLock guard(&dev->dev_lock);
+      sh->pipe_handle = dev->pipe->create_vs_state(dev->pipe, &st);
+   }
    ureg_free_tokens(sh->info.tokens);
    sh->info.tokens = NULL;
    if (!sh->pipe_handle) {
@@ -2643,10 +3550,13 @@ D3D9DeleteVertexShaderFunc(HANDLE hDevice, HANDLE hShader)
    D3D9Device *dev = (D3D9Device *)hDevice;
    D3D9ShaderObj *sh = (D3D9ShaderObj *)hShader;
    if (!dev || !sh) return S_OK;
+   D3D9DevLock guard(&dev->dev_lock);
    if (dev->vs == sh) {
       dev->pipe->bind_vs_state(dev->pipe, NULL);
       dev->vs = NULL;
    }
+   for (D3D9StateBlock *sb = dev->sb_list; sb; sb = sb->next)
+      if (sb->vs == sh) sb->vs = NULL;
    if (sh->pipe_handle)
       dev->pipe->delete_vs_state(dev->pipe, sh->pipe_handle);
    free(sh);
@@ -2658,6 +3568,12 @@ D3D9SetVertexShaderFunc(HANDLE hDevice, HANDLE hShader)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
+   if (dev->recording_sb) {
+      dev->recording_sb->has_vs = true;
+      dev->recording_sb->vs = (D3D9ShaderObj *)hShader;
+      return S_OK;
+   }
    dev->vs = (D3D9ShaderObj *)hShader;
    dev->velems_dirty = true;
    return S_OK;
@@ -2679,7 +3595,10 @@ D3D9CreatePixelShader(HANDLE hDevice, D3DDDIARG_CREATEPIXELSHADER *pData, const 
    }
    struct pipe_shader_state st = {};
    st.tokens = sh->info.tokens;
-   sh->pipe_handle = dev->pipe->create_fs_state(dev->pipe, &st);
+   {
+      D3D9DevLock guard(&dev->dev_lock);
+      sh->pipe_handle = dev->pipe->create_fs_state(dev->pipe, &st);
+   }
    ureg_free_tokens(sh->info.tokens);
    sh->info.tokens = NULL;
    if (!sh->pipe_handle) {
@@ -2696,10 +3615,13 @@ D3D9DeletePixelShader(HANDLE hDevice, HANDLE hShader)
    D3D9Device *dev = (D3D9Device *)hDevice;
    D3D9ShaderObj *sh = (D3D9ShaderObj *)hShader;
    if (!dev || !sh) return S_OK;
+   D3D9DevLock guard(&dev->dev_lock);
    if (dev->ps == sh) {
       dev->pipe->bind_fs_state(dev->pipe, NULL);
       dev->ps = NULL;
    }
+   for (D3D9StateBlock *sb = dev->sb_list; sb; sb = sb->next)
+      if (sb->ps == sh) sb->ps = NULL;
    if (sh->pipe_handle)
       dev->pipe->delete_fs_state(dev->pipe, sh->pipe_handle);
    free(sh);
@@ -2711,6 +3633,12 @@ D3D9SetPixelShader(HANDLE hDevice, HANDLE hShader)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
+   if (dev->recording_sb) {
+      dev->recording_sb->has_ps = true;
+      dev->recording_sb->ps = (D3D9ShaderObj *)hShader;
+      return S_OK;
+   }
    dev->ps = (D3D9ShaderObj *)hShader;
    return S_OK;
 }
@@ -2722,8 +3650,16 @@ D3D9SetVertexShaderConst(HANDLE hDevice, const D3DDDIARG_SETVERTEXSHADERCONST *p
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData || !pRegs) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    if (pData->Register < D3D9_MAX_CONST_F) {
       UINT cnt = MIN2(pData->Count, D3D9_MAX_CONST_F - pData->Register);
+      if (dev->recording_sb) {
+         dev->recording_sb->has_vs_cb = true;
+         memcpy(dev->recording_sb->vs_cb[pData->Register], pRegs, cnt * 16u);
+         for (UINT i = 0; i < cnt; ++i)
+            dev->recording_sb->has_vs_cb_reg[pData->Register + i] = true;
+         return S_OK;
+      }
       memcpy(dev->vs_cb[pData->Register], pRegs, cnt * 16u);
       dev->vs_cb_dirty = true;
    }
@@ -2735,11 +3671,19 @@ D3D9SetVertexShaderConstI(HANDLE hDevice, const D3DDDIARG_SETVERTEXSHADERCONSTI 
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData || !pRegs) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    for (UINT i = 0; i < pData->Count && (pData->Register + i) < D3D9_MAX_CONST_I; ++i) {
       UINT dst = D3D9_CB_INT_BASE + pData->Register + i;
-      for (int c = 0; c < 4; ++c)
-         dev->vs_cb[dst][c] = (float)pRegs[i * 4 + c];
-      dev->vs_cb_dirty = true;
+      if (dev->recording_sb) {
+         dev->recording_sb->has_vs_cb = true;
+         dev->recording_sb->has_vs_cb_reg[dst] = true;
+         for (int c = 0; c < 4; ++c)
+            dev->recording_sb->vs_cb[dst][c] = (float)pRegs[i * 4 + c];
+      } else {
+         for (int c = 0; c < 4; ++c)
+            dev->vs_cb[dst][c] = (float)pRegs[i * 4 + c];
+         dev->vs_cb_dirty = true;
+      }
    }
    return S_OK;
 }
@@ -2749,11 +3693,19 @@ D3D9SetVertexShaderConstB(HANDLE hDevice, const D3DDDIARG_SETVERTEXSHADERCONSTB 
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData || !pRegs) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    for (UINT i = 0; i < pData->Count && (pData->Register + i) < D3D9_MAX_CONST_B; ++i) {
       UINT dst = D3D9_CB_BOOL_BASE + pData->Register + i;
       float v = pRegs[i] ? 1.0f : 0.0f;
-      dev->vs_cb[dst][0] = dev->vs_cb[dst][1] = dev->vs_cb[dst][2] = dev->vs_cb[dst][3] = v;
-      dev->vs_cb_dirty = true;
+      if (dev->recording_sb) {
+         dev->recording_sb->has_vs_cb = true;
+         dev->recording_sb->has_vs_cb_reg[dst] = true;
+         dev->recording_sb->vs_cb[dst][0] = dev->recording_sb->vs_cb[dst][1] =
+            dev->recording_sb->vs_cb[dst][2] = dev->recording_sb->vs_cb[dst][3] = v;
+      } else {
+         dev->vs_cb[dst][0] = dev->vs_cb[dst][1] = dev->vs_cb[dst][2] = dev->vs_cb[dst][3] = v;
+         dev->vs_cb_dirty = true;
+      }
    }
    return S_OK;
 }
@@ -2763,8 +3715,16 @@ D3D9SetPixelShaderConst(HANDLE hDevice, const D3DDDIARG_SETPIXELSHADERCONST *pDa
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData || !pRegs) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    if (pData->Register < D3D9_MAX_CONST_F) {
       UINT cnt = MIN2(pData->Count, D3D9_MAX_CONST_F - pData->Register);
+      if (dev->recording_sb) {
+         dev->recording_sb->has_ps_cb = true;
+         memcpy(dev->recording_sb->ps_cb[pData->Register], pRegs, cnt * 16u);
+         for (UINT i = 0; i < cnt; ++i)
+            dev->recording_sb->has_ps_cb_reg[pData->Register + i] = true;
+         return S_OK;
+      }
       memcpy(dev->ps_cb[pData->Register], pRegs, cnt * 16u);
       dev->ps_cb_dirty = true;
    }
@@ -2776,11 +3736,19 @@ D3D9SetPixelShaderConstI(HANDLE hDevice, const D3DDDIARG_SETPIXELSHADERCONSTI *p
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData || !pRegs) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    for (UINT i = 0; i < pData->Count && (pData->Register + i) < D3D9_MAX_CONST_I; ++i) {
       UINT dst = D3D9_CB_INT_BASE + pData->Register + i;
-      for (int c = 0; c < 4; ++c)
-         dev->ps_cb[dst][c] = (float)pRegs[i * 4 + c];
-      dev->ps_cb_dirty = true;
+      if (dev->recording_sb) {
+         dev->recording_sb->has_ps_cb = true;
+         dev->recording_sb->has_ps_cb_reg[dst] = true;
+         for (int c = 0; c < 4; ++c)
+            dev->recording_sb->ps_cb[dst][c] = (float)pRegs[i * 4 + c];
+      } else {
+         for (int c = 0; c < 4; ++c)
+            dev->ps_cb[dst][c] = (float)pRegs[i * 4 + c];
+         dev->ps_cb_dirty = true;
+      }
    }
    return S_OK;
 }
@@ -2790,11 +3758,19 @@ D3D9SetPixelShaderConstB(HANDLE hDevice, const D3DDDIARG_SETPIXELSHADERCONSTB *p
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData || !pRegs) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    for (UINT i = 0; i < pData->Count && (pData->Register + i) < D3D9_MAX_CONST_B; ++i) {
       UINT dst = D3D9_CB_BOOL_BASE + pData->Register + i;
       float v = pRegs[i] ? 1.0f : 0.0f;
-      dev->ps_cb[dst][0] = dev->ps_cb[dst][1] = dev->ps_cb[dst][2] = dev->ps_cb[dst][3] = v;
-      dev->ps_cb_dirty = true;
+      if (dev->recording_sb) {
+         dev->recording_sb->has_ps_cb = true;
+         dev->recording_sb->has_ps_cb_reg[dst] = true;
+         dev->recording_sb->ps_cb[dst][0] = dev->recording_sb->ps_cb[dst][1] =
+            dev->recording_sb->ps_cb[dst][2] = dev->recording_sb->ps_cb[dst][3] = v;
+      } else {
+         dev->ps_cb[dst][0] = dev->ps_cb[dst][1] = dev->ps_cb[dst][2] = dev->ps_cb[dst][3] = v;
+         dev->ps_cb_dirty = true;
+      }
    }
    return S_OK;
 }
@@ -2806,6 +3782,17 @@ D3D9SetStreamSource(HANDLE hDevice, const D3DDDIARG_SETSTREAMSOURCE *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData || pData->Stream >= D3D9_MAX_STREAMS) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
+   if (dev->recording_sb) {
+      if (!dev->recording_sb->has_stream[pData->Stream])
+         dev->recording_sb->streams[pData->Stream] = dev->streams[pData->Stream];
+      dev->recording_sb->has_stream[pData->Stream] = true;
+      dev->recording_sb->streams[pData->Stream].vb = (D3D9Resource *)pData->hVertexBuffer;
+      dev->recording_sb->streams[pData->Stream].um_ptr = NULL;
+      dev->recording_sb->streams[pData->Stream].offset = pData->Offset;
+      dev->recording_sb->streams[pData->Stream].stride = pData->Stride;
+      return S_OK;
+   }
    dev->streams[pData->Stream].vb = (D3D9Resource *)pData->hVertexBuffer;
    dev->streams[pData->Stream].um_ptr = NULL;
    dev->streams[pData->Stream].offset = pData->Offset;
@@ -2819,6 +3806,7 @@ D3D9SetStreamSourceUm(HANDLE hDevice, const D3DDDIARG_SETSTREAMSOURCEUM *pData, 
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData || pData->Stream >= D3D9_MAX_STREAMS) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    dev->streams[pData->Stream].vb = NULL;
    dev->streams[pData->Stream].um_ptr = pUMBuffer;
    dev->streams[pData->Stream].offset = 0;
@@ -2832,7 +3820,16 @@ D3D9SetStreamSourceFreq(HANDLE hDevice, const D3DDDIARG_SETSTREAMSOURCEFREQ *pDa
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData || pData->Stream >= D3D9_MAX_STREAMS) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
+   if (dev->recording_sb) {
+      if (!dev->recording_sb->has_stream[pData->Stream])
+         dev->recording_sb->streams[pData->Stream] = dev->streams[pData->Stream];
+      dev->recording_sb->has_stream[pData->Stream] = true;
+      dev->recording_sb->streams[pData->Stream].freq = pData->Divider;
+      return S_OK;
+   }
    dev->streams[pData->Stream].freq = pData->Divider;
+   dev->velems_dirty = true;
    return S_OK;
 }
 
@@ -2841,6 +3838,13 @@ D3D9SetIndices(HANDLE hDevice, const D3DDDIARG_SETINDICES *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
+   if (dev->recording_sb) {
+      dev->recording_sb->has_ib = true;
+      dev->recording_sb->ib = (D3D9Resource *)pData->hIndexBuffer;
+      dev->recording_sb->ib_stride = pData->Stride ? pData->Stride : 2u;
+      return S_OK;
+   }
    dev->ib = (D3D9Resource *)pData->hIndexBuffer;
    dev->ib_um_ptr = NULL;
    dev->ib_stride = pData->Stride ? pData->Stride : 2u;
@@ -2852,6 +3856,7 @@ D3D9SetIndicesUm(HANDLE hDevice, UINT IndexSize, const VOID *pUMBuffer)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    dev->ib = NULL;
    dev->ib_um_ptr = pUMBuffer;
    dev->ib_stride = IndexSize ? IndexSize : 2u;
@@ -2864,6 +3869,7 @@ D3D9DrawPrimitive(HANDLE hDevice, const D3DDDIARG_DRAWPRIMITIVE *pData, const UI
    (void)pFlagBuffer;
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData || pData->PrimitiveCount == 0) return S_OK;
+   D3D9DevLock guard(&dev->dev_lock);
 
    UINT vcount = 0;
    enum mesa_prim prim = D3D9PrimToPipe(pData->PrimitiveType, pData->PrimitiveCount, &vcount);
@@ -2890,6 +3896,7 @@ D3D9DrawPrimitive2(HANDLE hDevice, const D3DDDIARG_DRAWPRIMITIVE2 *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData || pData->PrimitiveCount == 0) return S_OK;
+   D3D9DevLock guard(&dev->dev_lock);
    UINT stride = dev->streams[0].stride ? dev->streams[0].stride : 1u;
    D3DDDIARG_DRAWPRIMITIVE dp = { pData->PrimitiveType, pData->FirstVertexOffset / stride, pData->PrimitiveCount };
    return D3D9DrawPrimitive(hDevice, &dp, NULL);
@@ -2900,6 +3907,7 @@ D3D9DrawIndexedPrimitive(HANDLE hDevice, const D3DDDIARG_DRAWINDEXEDPRIMITIVE *p
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData || pData->PrimitiveCount == 0) return S_OK;
+   D3D9DevLock guard(&dev->dev_lock);
 
    UINT icount = 0;
    enum mesa_prim prim = D3D9PrimToPipe(pData->PrimitiveType, pData->PrimitiveCount, &icount);
@@ -2941,6 +3949,11 @@ D3D9DrawIndexedPrimitive(HANDLE hDevice, const D3DDDIARG_DRAWINDEXEDPRIMITIVE *p
       info.index_size = isize;
       info.mode = prim;
       info.index.resource = ib_res;
+      UINT freq0 = dev->streams[0].freq;
+      if (freq0 & 0x40000000u /* D3DSTREAMSOURCE_INDEXEDDATA */) {
+         UINT ic = freq0 & 0x3FFFFFFFu;
+         info.instance_count = ic ? ic : 1u;
+      }
       draw.start = pData->StartIndex;
       draw.count = icount;
       draw.index_bias = pData->BaseVertexIndex;
@@ -2960,6 +3973,7 @@ D3D9DrawIndexedPrimitive2(HANDLE hDevice, const D3DDDIARG_DRAWINDEXEDPRIMITIVE2 
    (void)pFlagBuffer;
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData || pData->PrimitiveCount == 0) return S_OK;
+   D3D9DevLock guard(&dev->dev_lock);
    UINT vstride = dev->streams[0].stride ? dev->streams[0].stride : 1u;
    UINT isize = (dwIndicesSize == 4u) ? 4u : (dev->ib_stride == 4u ? 4u : 2u);
    const void *saved_um = dev->ib_um_ptr;
@@ -2990,6 +4004,7 @@ D3D9CreateQuery(HANDLE hDevice, D3DDDIARG_CREATEQUERY *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    D3D9Query *q = (D3D9Query *)calloc(1, sizeof(*q));
    if (!q) return E_OUTOFMEMORY;
    q->type = pData->QueryType;
@@ -3005,6 +4020,7 @@ D3D9DestroyQuery(HANDLE hDevice, HANDLE hQuery)
    D3D9Device *dev = (D3D9Device *)hDevice;
    D3D9Query *q = (D3D9Query *)hQuery;
    if (!dev || !q) return S_OK;
+   D3D9DevLock guard(&dev->dev_lock);
    if (q->pq) dev->pipe->destroy_query(dev->pipe, q->pq);
    if (q->fence) dev->pipe->screen->fence_reference(dev->pipe->screen, &q->fence, NULL);
    free(q);
@@ -3016,6 +4032,7 @@ D3D9IssueQuery(HANDLE hDevice, const D3DDDIARG_ISSUEQUERY *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData || !pData->hQuery) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    D3D9Query *q = (D3D9Query *)pData->hQuery;
    if (q->type == D3DDDIQUERYTYPE_EVENT && pData->Flags.End) {
       if (q->fence) dev->pipe->screen->fence_reference(dev->pipe->screen, &q->fence, NULL);
@@ -3036,6 +4053,7 @@ D3D9GetQueryData(HANDLE hDevice, const D3DDDIARG_GETQUERYDATA *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData || !pData->hQuery || !pData->pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    D3D9Query *q = (D3D9Query *)pData->hQuery;
    switch (q->type) {
    case D3DDDIQUERYTYPE_EVENT:
@@ -3081,7 +4099,10 @@ D3D9GetQueryData(HANDLE hDevice, const D3DDDIARG_GETQUERYDATA *pData)
 static HRESULT APIENTRY D3D9Flush(HANDLE hDevice)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
-   if (dev) D3D9FlushPendingReleases(dev, false);
+   if (dev) {
+      D3D9DevLock guard(&dev->dev_lock);
+      D3D9FlushPendingReleases(dev, false);
+   }
    return S_OK;
 }
 
@@ -3096,6 +4117,7 @@ static HRESULT APIENTRY D3D9ResolveSharedResource(HANDLE hDevice, const D3DDDIAR
    (void)pData;
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (dev && dev->pipe) {
+      D3D9DevLock guard(&dev->dev_lock);
       dev->pipe->flush(dev->pipe, NULL, 0);
       mali_drm_flush_wddm_batch();
    }
@@ -3110,7 +4132,272 @@ static HRESULT APIENTRY D3D9ValidateDevice(HANDLE hDevice, D3DDDIARG_VALIDATETEX
 }
 
 static HRESULT APIENTRY D3D9UpdateWInfo(HANDLE hDevice, const D3DDDIARG_WINFO *pData) { (void)hDevice; (void)pData; return S_OK; }
-static HRESULT APIENTRY D3D9StateSet(HANDLE hDevice, D3DDDIARG_STATESET *pData) { (void)hDevice; if (pData && !pData->hStateSet) pData->hStateSet = (HANDLE)(uintptr_t)1; return S_OK; }
+
+/* ---- Real D3D9 StateBlocks (BEGIN / END / CREATE / CAPTURE / EXECUTE / DELETE) ---- */
+
+static bool
+D3D9StateBlockOwned(D3D9Device *dev, D3D9StateBlock *target)
+{
+   if (!target) return false;
+   for (D3D9StateBlock *sb = dev->sb_list; sb; sb = sb->next)
+      if (sb == target) return true;
+   return false;
+}
+
+static void
+D3D9StateBlockCaptureType(D3D9Device *dev, D3D9StateBlock *sb, D3DSTATEBLOCKTYPE type)
+{
+   bool all = (type == D3DSBT_ALL);
+   bool pix = (type == D3DSBT_ALL || type == D3DSBT_PIXELSTATE);
+   bool vtx = (type == D3DSBT_ALL || type == D3DSBT_VERTEXSTATE);
+
+   if (all || pix || vtx) {
+      for (UINT i = 0; i < D3D9_MAX_RS; ++i) {
+         sb->has_rs[i] = true;
+         sb->rs[i] = dev->rs[i];
+      }
+   }
+   if (pix) {
+      for (UINT i = 0; i < D3D9_MAX_SAMPLERS; ++i) {
+         sb->has_samp[i] = true;
+         sb->samp[i] = dev->samp[i];
+      }
+      for (UINT s = 0; s < 8; ++s) {
+         for (UINT t = 0; t < 36; ++t) {
+            sb->has_tss[s][t] = true;
+            sb->tss[s][t] = dev->tss[s][t];
+         }
+      }
+      sb->has_ps = true;
+      sb->ps = dev->ps;
+      sb->has_ps_cb = true;
+      for (UINT i = 0; i < D3D9_CB_TOTAL_VEC4; ++i)
+         sb->has_ps_cb_reg[i] = true;
+      memcpy(sb->ps_cb, dev->ps_cb, sizeof(dev->ps_cb));
+   }
+   if (vtx) {
+      for (UINT i = 0; i < D3D9_MAX_VS_SAMPLERS; ++i) {
+         sb->has_vs_samp[i] = true;
+         sb->vs_samp[i] = dev->vs_samp[i];
+      }
+      sb->has_vs = true;
+      sb->vs = dev->vs;
+      sb->has_vdecl = true;
+      sb->vdecl = dev->vdecl;
+      sb->has_vs_cb = true;
+      for (UINT i = 0; i < D3D9_CB_TOTAL_VEC4; ++i)
+         sb->has_vs_cb_reg[i] = true;
+      memcpy(sb->vs_cb, dev->vs_cb, sizeof(dev->vs_cb));
+   }
+   if (all) {
+      for (UINT i = 0; i < D3D9_MAX_SAMPLERS; ++i) {
+         sb->has_tex[i] = true;
+         sb->tex[i] = dev->tex[i];
+      }
+      for (UINT i = 0; i < D3D9_MAX_VS_SAMPLERS; ++i) {
+         sb->has_vs_tex[i] = true;
+         sb->vs_tex[i] = dev->vs_tex[i];
+      }
+      for (UINT i = 0; i < D3D9_MAX_STREAMS; ++i) {
+         sb->has_stream[i] = true;
+         sb->streams[i] = dev->streams[i];
+         sb->streams[i].um_ptr = NULL;
+      }
+      sb->has_ib = true;
+      sb->ib = dev->ib;
+      sb->ib_stride = dev->ib_stride;
+      sb->has_vp = true;
+      sb->vp = dev->vp;
+      sb->has_zrange = true;
+      sb->zrange = dev->zrange;
+      sb->has_scissor = true;
+      sb->scissor = dev->scissor;
+      sb->has_mat = true;
+      memcpy(sb->mat_world, dev->mat_world, 64);
+      memcpy(sb->mat_view, dev->mat_view, 64);
+      memcpy(sb->mat_proj, dev->mat_proj, 64);
+   }
+}
+
+static void
+D3D9StateBlockRecapture(D3D9Device *dev, D3D9StateBlock *sb)
+{
+   for (UINT i = 0; i < D3D9_MAX_RS; ++i)
+      if (sb->has_rs[i]) sb->rs[i] = dev->rs[i];
+   for (UINT i = 0; i < D3D9_MAX_SAMPLERS; ++i) {
+      if (sb->has_samp[i]) sb->samp[i] = dev->samp[i];
+      if (sb->has_tex[i]) sb->tex[i] = dev->tex[i];
+   }
+   for (UINT i = 0; i < D3D9_MAX_VS_SAMPLERS; ++i) {
+      if (sb->has_vs_samp[i]) sb->vs_samp[i] = dev->vs_samp[i];
+      if (sb->has_vs_tex[i]) sb->vs_tex[i] = dev->vs_tex[i];
+   }
+   for (UINT s = 0; s < 8; ++s)
+      for (UINT t = 0; t < 36; ++t)
+         if (sb->has_tss[s][t]) sb->tss[s][t] = dev->tss[s][t];
+   if (sb->has_vs) sb->vs = dev->vs;
+   if (sb->has_ps) sb->ps = dev->ps;
+   if (sb->has_vdecl) sb->vdecl = dev->vdecl;
+   for (UINT i = 0; i < D3D9_MAX_STREAMS; ++i) {
+      if (sb->has_stream[i]) {
+         sb->streams[i] = dev->streams[i];
+         sb->streams[i].um_ptr = NULL;
+      }
+   }
+   if (sb->has_ib) { sb->ib = dev->ib; sb->ib_stride = dev->ib_stride; }
+   if (sb->has_vp) sb->vp = dev->vp;
+   if (sb->has_zrange) sb->zrange = dev->zrange;
+   if (sb->has_scissor) sb->scissor = dev->scissor;
+   if (sb->has_vs_cb) {
+      for (UINT i = 0; i < D3D9_CB_TOTAL_VEC4; ++i)
+         if (sb->has_vs_cb_reg[i]) memcpy(sb->vs_cb[i], dev->vs_cb[i], 16);
+   }
+   if (sb->has_ps_cb) {
+      for (UINT i = 0; i < D3D9_CB_TOTAL_VEC4; ++i)
+         if (sb->has_ps_cb_reg[i]) memcpy(sb->ps_cb[i], dev->ps_cb[i], 16);
+   }
+   if (sb->has_mat) {
+      memcpy(sb->mat_world, dev->mat_world, 64);
+      memcpy(sb->mat_view, dev->mat_view, 64);
+      memcpy(sb->mat_proj, dev->mat_proj, 64);
+   }
+}
+
+static void
+D3D9StateBlockApply(D3D9Device *dev, const D3D9StateBlock *sb)
+{
+   bool any_rs = false;
+   for (UINT i = 0; i < D3D9_MAX_RS; ++i) {
+      if (sb->has_rs[i]) {
+         dev->rs[i] = sb->rs[i];
+         any_rs = true;
+      }
+   }
+   if (any_rs) {
+      dev->blend_dirty = true;
+      dev->dsa_dirty = true;
+      dev->rast_dirty = true;
+      dev->fb_dirty = true;
+      if (sb->has_rs[D3DDDIRS_TEXTUREFACTOR]) {
+         D3D9UnpackColor(dev->rs[D3DDDIRS_TEXTUREFACTOR], dev->ps_cb[D3D9_CB_AUX_BASE + 1]);
+         dev->ps_cb_dirty = true;
+      }
+   }
+   for (UINT i = 0; i < D3D9_MAX_SAMPLERS; ++i) {
+      if (sb->has_samp[i]) { dev->samp[i] = sb->samp[i]; dev->samp_dirty = true; dev->tex_dirty = true; }
+      if (sb->has_tex[i]) { dev->tex[i] = sb->tex[i]; dev->tex_dirty = true; }
+   }
+   for (UINT i = 0; i < D3D9_MAX_VS_SAMPLERS; ++i) {
+      if (sb->has_vs_samp[i]) { dev->vs_samp[i] = sb->vs_samp[i]; dev->vs_samp_dirty = true; dev->vs_tex_dirty = true; }
+      if (sb->has_vs_tex[i]) { dev->vs_tex[i] = sb->vs_tex[i]; dev->vs_tex_dirty = true; }
+   }
+   for (UINT s = 0; s < 8; ++s) {
+      for (UINT t = 0; t < 36; ++t) {
+         if (sb->has_tss[s][t]) {
+            dev->tss[s][t] = sb->tss[s][t];
+            if (s < D3D9_FFP_PS_MAX_STAGES && t == D3DDDITSS_CONSTANT) {
+               D3D9UnpackColor(dev->tss[s][t], dev->ps_cb[D3D9_CB_AUX_BASE + 2 + s]);
+               dev->ps_cb_dirty = true;
+            }
+         }
+      }
+   }
+   if (sb->has_vs) { dev->vs = sb->vs; dev->velems_dirty = true; }
+   if (sb->has_ps) { dev->ps = sb->ps; }
+   if (sb->has_vdecl) { dev->vdecl = sb->vdecl; dev->velems_dirty = true; }
+   for (UINT i = 0; i < D3D9_MAX_STREAMS; ++i) {
+      if (sb->has_stream[i]) {
+         dev->streams[i] = sb->streams[i];
+         dev->velems_dirty = true;
+      }
+   }
+   if (sb->has_ib) { dev->ib = sb->ib; dev->ib_um_ptr = NULL; dev->ib_stride = sb->ib_stride; }
+   if (sb->has_vp) { dev->vp = sb->vp; dev->vp_dirty = true; }
+   if (sb->has_zrange) { dev->zrange = sb->zrange; dev->vp_dirty = true; }
+   if (sb->has_scissor) { dev->scissor = sb->scissor; dev->scissor_dirty = true; }
+   if (sb->has_vs_cb) {
+      for (UINT i = 0; i < D3D9_CB_TOTAL_VEC4; ++i)
+         if (sb->has_vs_cb_reg[i]) memcpy(dev->vs_cb[i], sb->vs_cb[i], 16);
+      dev->vs_cb_dirty = true;
+   }
+   if (sb->has_ps_cb) {
+      for (UINT i = 0; i < D3D9_CB_TOTAL_VEC4; ++i)
+         if (sb->has_ps_cb_reg[i]) memcpy(dev->ps_cb[i], sb->ps_cb[i], 16);
+      dev->ps_cb_dirty = true;
+   }
+   if (sb->has_mat) {
+      memcpy(dev->mat_world, sb->mat_world, 64);
+      memcpy(dev->mat_view, sb->mat_view, 64);
+      memcpy(dev->mat_proj, sb->mat_proj, 64);
+      dev->mat_dirty = true;
+   }
+}
+
+static HRESULT APIENTRY
+D3D9StateSet(HANDLE hDevice, D3DDDIARG_STATESET *pData)
+{
+   D3D9Device *dev = (D3D9Device *)hDevice;
+   if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
+
+   switch (pData->Operation) {
+   case D3D9_STATESET_BEGIN: {
+      D3D9StateBlock *sb = (D3D9StateBlock *)calloc(1, sizeof(*sb));
+      if (!sb) return E_OUTOFMEMORY;
+      sb->type = pData->StateBlockType;
+      sb->next = dev->sb_list;
+      if (dev->sb_list) dev->sb_list->prev = sb;
+      dev->sb_list = sb;
+      dev->recording_sb = sb;
+      pData->hStateSet = (HANDLE)sb;
+      return S_OK;
+   }
+   case D3D9_STATESET_END: {
+      if (dev->recording_sb) {
+         pData->hStateSet = (HANDLE)dev->recording_sb;
+         dev->recording_sb = NULL;
+      }
+      return S_OK;
+   }
+   case D3D9_STATESET_CREATE: {
+      D3D9StateBlock *sb = (D3D9StateBlock *)calloc(1, sizeof(*sb));
+      if (!sb) return E_OUTOFMEMORY;
+      sb->type = pData->StateBlockType;
+      sb->next = dev->sb_list;
+      if (dev->sb_list) dev->sb_list->prev = sb;
+      dev->sb_list = sb;
+      D3D9StateBlockCaptureType(dev, sb, pData->StateBlockType);
+      pData->hStateSet = (HANDLE)sb;
+      return S_OK;
+   }
+   case D3D9_STATESET_CAPTURE: {
+      D3D9StateBlock *sb = (D3D9StateBlock *)pData->hStateSet;
+      if (D3D9StateBlockOwned(dev, sb))
+         D3D9StateBlockRecapture(dev, sb);
+      return S_OK;
+   }
+   case D3D9_STATESET_EXECUTE: {
+      D3D9StateBlock *sb = (D3D9StateBlock *)pData->hStateSet;
+      if (D3D9StateBlockOwned(dev, sb))
+         D3D9StateBlockApply(dev, sb);
+      return S_OK;
+   }
+   case D3D9_STATESET_DELETE: {
+      D3D9StateBlock *sb = (D3D9StateBlock *)pData->hStateSet;
+      if (D3D9StateBlockOwned(dev, sb)) {
+         if (dev->recording_sb == sb) dev->recording_sb = NULL;
+         if (sb->prev) sb->prev->next = sb->next;
+         else dev->sb_list = sb->next;
+         if (sb->next) sb->next->prev = sb->prev;
+         free(sb);
+      }
+      return S_OK;
+   }
+   default:
+      return S_OK;
+   }
+}
+
 static HRESULT APIENTRY D3D9SetPriority(HANDLE hDevice, const D3DDDIARG_SETPRIORITY *pData) { (void)hDevice; (void)pData; return S_OK; }
 static HRESULT APIENTRY D3D9UpdatePalette(HANDLE hDevice, const D3DDDIARG_UPDATEPALETTE *pData, const PALETTEENTRY *pEntries) { (void)hDevice; (void)pData; (void)pEntries; return S_OK; }
 static HRESULT APIENTRY D3D9SetPalette(HANDLE hDevice, const D3DDDIARG_SETPALETTE *pData) { (void)hDevice; (void)pData; return S_OK; }
@@ -3125,8 +4412,85 @@ static HRESULT APIENTRY D3D9DrawRectPatch(HANDLE hDevice, const D3DDDIARG_DRAWRE
 static HRESULT APIENTRY D3D9DrawTriPatch(HANDLE hDevice, const D3DDDIARG_DRAWTRIPATCH *pData, const D3DDDITRIPATCH_INFO *pInfo, const FLOAT *pSegs) { (void)hDevice; (void)pData; (void)pInfo; (void)pSegs; return S_OK; }
 static HRESULT APIENTRY D3D9SetConvolutionKernelMono(HANDLE hDevice, const D3DDDIARG_SETCONVOLUTIONKERNELMONO *pData) { (void)hDevice; (void)pData; return S_OK; }
 static HRESULT APIENTRY D3D9ComposeRects(HANDLE hDevice, const D3DDDIARG_COMPOSERECTS *pData) { (void)hDevice; (void)pData; return S_OK; }
-static HRESULT APIENTRY D3D9DepthFill(HANDLE hDevice, const D3DDDIARG_DEPTHFILL *pData) { (void)hDevice; (void)pData; return S_OK; }
-static HRESULT APIENTRY D3D9GenerateMipSubLevels(HANDLE hDevice, const D3DDDIARG_GENERATEMIPSUBLEVELS *pData) { (void)hDevice; (void)pData; return S_OK; }
+
+static HRESULT APIENTRY
+D3D9DepthFill(HANDLE hDevice, const D3DDDIARG_DEPTHFILL *pData)
+{
+   D3D9Device *dev = (D3D9Device *)hDevice;
+   if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
+   D3D9Resource *dst = (D3D9Resource *)pData->hResource;
+   if (!dst || !dst->resource) return S_OK;
+
+   int w = pData->DstRect.right - pData->DstRect.left;
+   int h = pData->DstRect.bottom - pData->DstRect.top;
+   if (w <= 0 || h <= 0) return S_OK;
+
+   UINT level = pData->SubResourceIndex % (dst->mip_levels ? dst->mip_levels : 1u);
+   UINT layer = pData->SubResourceIndex / (dst->mip_levels ? dst->mip_levels : 1u);
+   struct pipe_surface surf = {};
+   surf.texture = dst->resource;
+   surf.format = dst->resource->format;
+   surf.level = level;
+   surf.first_layer = layer;
+   surf.last_layer = layer;
+
+   double depth = 1.0;
+   if (dst->format == D3DDDIFMT_D16 || dst->format == kFmtDF16) {
+      depth = (double)(pData->Depth & 0xFFFFu) / 65535.0;
+   } else if (dst->format == D3DDDIFMT_D32F_LOCKABLE) {
+      float f = 1.0f;
+      memcpy(&f, &pData->Depth, 4);
+      depth = (double)f;
+   } else {
+      UINT d24 = (pData->Depth & 0xFF000000u) ? ((pData->Depth >> 8) & 0xFFFFFFu) : (pData->Depth & 0xFFFFFFu);
+      depth = (double)d24 / 16777215.0;
+   }
+   if (depth < 0.0) depth = 0.0;
+   if (depth > 1.0) depth = 1.0;
+
+   dev->pipe->clear_depth_stencil(dev->pipe, &surf, PIPE_CLEAR_DEPTH, depth, 0,
+                                  (unsigned)pData->DstRect.left, (unsigned)pData->DstRect.top,
+                                  (unsigned)w, (unsigned)h, false);
+   return S_OK;
+}
+
+static HRESULT APIENTRY
+D3D9GenerateMipSubLevels(HANDLE hDevice, const D3DDDIARG_GENERATEMIPSUBLEVELS *pData)
+{
+   D3D9Device *dev = (D3D9Device *)hDevice;
+   if (!dev || !pData) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
+   D3D9Resource *res = (D3D9Resource *)pData->hResource;
+   if (!res || !res->resource || res->mip_levels <= 1u) return S_OK;
+
+   UINT layers = res->is_cube ? 6u : 1u;
+   unsigned filter = (pData->Filter == D3DDDITEXF_POINT) ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
+
+   for (UINT layer = 0; layer < layers; ++layer) {
+      for (UINT lvl = 1; lvl < res->mip_levels; ++lvl) {
+         struct pipe_blit_info bi = {};
+         bi.src.resource = res->resource;
+         bi.src.level = lvl - 1u;
+         bi.src.format = res->resource->format;
+         u_box_3d(0, 0, (int)layer,
+                  (int)u_minify(res->resource->width0, lvl - 1u),
+                  (int)u_minify(res->resource->height0, lvl - 1u),
+                  1, &bi.src.box);
+         bi.dst.resource = res->resource;
+         bi.dst.level = lvl;
+         bi.dst.format = res->resource->format;
+         u_box_3d(0, 0, (int)layer,
+                  (int)u_minify(res->resource->width0, lvl),
+                  (int)u_minify(res->resource->height0, lvl),
+                  1, &bi.dst.box);
+         bi.mask = PIPE_MASK_RGBA;
+         bi.filter = filter;
+         dev->pipe->blit(dev->pipe, &bi);
+      }
+   }
+   return S_OK;
+}
 static HRESULT APIENTRY D3D9QueryResourceResidency(HANDLE hDevice, const D3DDDIARG_QUERYRESOURCERESIDENCY *pData) { (void)hDevice; (void)pData; return S_OK; }
 static HRESULT APIENTRY D3D9Discard(HANDLE hDevice, const D3DDDIARG_DISCARD *pData) { (void)hDevice; (void)pData; return S_OK; }
 static HRESULT APIENTRY D3D9OfferResources(HANDLE hDevice, const D3DDDIARG_OFFERRESOURCES *pData) { (void)hDevice; (void)pData; return S_OK; }
@@ -3192,9 +4556,12 @@ static VOID APIENTRY D3D9ReleaseResource(HANDLE hDevice, const D3DDDIARG_SYNCTOK
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData) return;
-   if (dev->pipe) {
-      dev->pipe->flush(dev->pipe, NULL, 0);
-      mali_drm_flush_wddm_batch();
+   {
+      D3D9DevLock guard(&dev->dev_lock);
+      if (dev->pipe) {
+         dev->pipe->flush(dev->pipe, NULL, 0);
+         mali_drm_flush_wddm_batch();
+      }
    }
 #if (D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_1_3)
    if (dev->cb.pfnReleaseResourceCb && pData->hSyncToken) {
@@ -3218,6 +4585,7 @@ static HRESULT APIENTRY D3D9UpdateSubresourceUP(HANDLE hDevice, const D3DDDIARG_
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData || !pData->hResource || !pData->pSysMemUP) return E_INVALIDARG;
+   D3D9DevLock guard(&dev->dev_lock);
    D3D9Resource *r = (D3D9Resource *)pData->hResource;
    if (!r->resource) return S_OK;
    UINT level = pData->SubResourceIndex % r->mip_levels;
@@ -3250,23 +4618,100 @@ D3D9DestroyDevice(HANDLE hDevice)
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev) return S_OK;
 
+   EnterCriticalSection(&dev->dev_lock);
+
    D3D9FlushPendingReleases(dev, true);
 
-   for (int a = 0; a < 2; ++a)
-      for (int b = 0; b < 2; ++b) {
-         if (dev->ffp_ps[a][b]) {
-            if (dev->ffp_ps[a][b]->pipe_handle)
-               dev->pipe->delete_fs_state(dev->pipe, dev->ffp_ps[a][b]->pipe_handle);
-            free(dev->ffp_ps[a][b]);
-         }
-         for (int c = 0; c < 2; ++c) {
-            if (dev->ffp_vs[a][b][c]) {
-               if (dev->ffp_vs[a][b][c]->pipe_handle)
-                  dev->pipe->delete_vs_state(dev->pipe, dev->ffp_vs[a][b][c]->pipe_handle);
-               free(dev->ffp_vs[a][b][c]);
-            }
-         }
+   if (dev->pipe) {
+      /* Unbind all active shaders, sampler views, CBs, VBs and framebuffer BEFORE
+       * deleting shaders/sampler-views or destroying the Panfrost pipe context.
+       * Panfrost allocates sampler_view & transfer objects under pipe's ralloc ctx,
+       * so any leaked/bound object causes ralloc_free heap corruption (0xC0000374). */
+      dev->pipe->bind_vs_state(dev->pipe, NULL);
+      dev->pipe->bind_fs_state(dev->pipe, NULL);
+
+      if (dev->bound_fs_views > 0) {
+         dev->pipe->set_sampler_views(dev->pipe, MESA_SHADER_FRAGMENT, 0, 0, dev->bound_fs_views, NULL);
+         dev->bound_fs_views = 0;
       }
+      if (dev->bound_vs_views > 0) {
+         dev->pipe->set_sampler_views(dev->pipe, MESA_SHADER_VERTEX, 0, 0, dev->bound_vs_views, NULL);
+         dev->bound_vs_views = 0;
+      }
+
+      dev->pipe->set_constant_buffer(dev->pipe, MESA_SHADER_VERTEX, 0, NULL);
+      dev->pipe->set_constant_buffer(dev->pipe, MESA_SHADER_FRAGMENT, 0, NULL);
+
+      if (dev->cso) {
+         struct pipe_framebuffer_state empty_fb = {};
+         cso_set_framebuffer(dev->cso, &empty_fb);
+         cso_set_vertex_buffers(dev->cso, 0, NULL);
+      }
+
+      /* Detach any resources still alive on this device and release all pipe-owned
+       * transfers/staging/sampler_views cleanly before pipe->destroy(). */
+      while (dev->res_list) {
+         D3D9Resource *r = dev->res_list;
+         dev->res_list = r->dev_next;
+         r->owner_dev = NULL;
+         r->dev_prev = NULL;
+         r->dev_next = NULL;
+         if (r->sv)
+            pipe_sampler_view_reference(&r->sv, NULL);
+         for (UINT i = 0; i < r->surf_count; ++i) {
+            if (r->transfers && r->transfers[i]) {
+               if (r->is_buffer) pipe_buffer_unmap(dev->pipe, r->transfers[i]);
+               else pipe_texture_unmap(dev->pipe, r->transfers[i]);
+               r->transfers[i] = NULL;
+            }
+            if (r->async_transfers && r->async_transfers[i]) {
+               if (r->is_buffer) pipe_buffer_unmap(dev->pipe, r->async_transfers[i]);
+               else pipe_texture_unmap(dev->pipe, r->async_transfers[i]);
+               r->async_transfers[i] = NULL;
+            }
+            if (r->staging && r->staging[i])
+               pipe_resource_reference(&r->staging[i], NULL);
+         }
+         while (r->rename_cookies) {
+            D3D9RenameCookie *ck = r->rename_cookies;
+            r->rename_cookies = ck->next;
+            pipe_resource_reference(&ck->new_resource, NULL);
+            free(ck);
+         }
+         r->latest_async_res = NULL;
+      }
+
+      while (dev->ffp_vs_list) {
+         D3D9FfpVsEntry *e = dev->ffp_vs_list;
+         dev->ffp_vs_list = e->next;
+         if (e->shader) {
+            if (e->shader->pipe_handle)
+               dev->pipe->delete_vs_state(dev->pipe, e->shader->pipe_handle);
+            free(e->shader);
+         }
+         free(e);
+      }
+      while (dev->ffp_ps_list) {
+         D3D9FfpPsEntry *e = dev->ffp_ps_list;
+         dev->ffp_ps_list = e->next;
+         if (e->shader) {
+            if (e->shader->pipe_handle)
+               dev->pipe->delete_fs_state(dev->pipe, e->shader->pipe_handle);
+            free(e->shader);
+         }
+         free(e);
+      }
+
+      dev->pipe->flush(dev->pipe, NULL, 0);
+      mali_drm_flush_wddm_batch();
+   }
+
+   while (dev->sb_list) {
+      D3D9StateBlock *sb = dev->sb_list;
+      dev->sb_list = sb->next;
+      free(sb);
+   }
+   dev->recording_sb = NULL;
 
    pipe_resource_reference(&dev->vs_cb_buf, NULL);
    pipe_resource_reference(&dev->ps_cb_buf, NULL);
@@ -3279,6 +4724,12 @@ D3D9DestroyDevice(HANDLE hDevice)
       D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT d = { dev->hPresentSync };
       dev->cb.pfnDestroySynchronizationObjectCb(dev->hRTDevice, &d);
    }
+   if (dev->hPresentDoneSync && dev->cb.pfnDestroySynchronizationObjectCb) {
+      D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT d = { dev->hPresentDoneSync };
+      dev->cb.pfnDestroySynchronizationObjectCb(dev->hRTDevice, &d);
+   }
+   if (dev->hPresentDoneEvent)
+      CloseHandle(dev->hPresentDoneEvent);
    if (dev->hContext && dev->cb.pfnDestroyContextCb) {
       D3DDDICB_DESTROYCONTEXT d = { dev->hContext };
       dev->cb.pfnDestroyContextCb(dev->hRTDevice, &d);
@@ -3290,6 +4741,9 @@ D3D9DestroyDevice(HANDLE hDevice)
 
    if (dev->cso) cso_destroy_context(dev->cso);
    if (dev->pipe) dev->pipe->destroy(dev->pipe);
+
+   LeaveCriticalSection(&dev->dev_lock);
+   DeleteCriticalSection(&dev->dev_lock);
    free(dev);
    return S_OK;
 }
@@ -3359,6 +4813,15 @@ static const FORMATOP kD3D9FormatOps[] = {
    { D3DDDIFMT_D24X8, FORMATOP_ZSTENCIL | FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH, 0, 0, 0 },
    { D3DDDIFMT_D24S8, FORMATOP_ZSTENCIL | FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH, 0, 0, 0 },
    { D3DDDIFMT_D32F_LOCKABLE, FORMATOP_ZSTENCIL | FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH, 0, 0, 0 },
+   { D3DDDIFMT_V8U8, FORMATOP_TEXTURE | FORMATOP_CUBETEXTURE | FORMATOP_BUMPMAP, 0, 0, 0 },
+   { D3DDDIFMT_Q8W8V8U8, FORMATOP_TEXTURE | FORMATOP_CUBETEXTURE | FORMATOP_BUMPMAP, 0, 0, 0 },
+   { D3DDDIFMT_V16U16, FORMATOP_TEXTURE | FORMATOP_CUBETEXTURE | FORMATOP_BUMPMAP, 0, 0, 0 },
+   { (D3DDDIFORMAT)MAKEFOURCC('N','U','L','L'), FORMATOP_OFFSCREEN_RENDERTARGET | FORMATOP_SAME_FORMAT_RENDERTARGET, 0, 0, 0 },
+   { (D3DDDIFORMAT)MAKEFOURCC('I','N','T','Z'), FORMATOP_TEXTURE | FORMATOP_ZSTENCIL | FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH, 0, 0, 0 },
+   { (D3DDDIFORMAT)MAKEFOURCC('D','F','2','4'), FORMATOP_TEXTURE | FORMATOP_ZSTENCIL | FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH, 0, 0, 0 },
+   { (D3DDDIFORMAT)MAKEFOURCC('D','F','1','6'), FORMATOP_TEXTURE | FORMATOP_ZSTENCIL | FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH, 0, 0, 0 },
+   { (D3DDDIFORMAT)MAKEFOURCC('A','T','I','1'), FORMATOP_TEXTURE | FORMATOP_VOLUMETEXTURE | FORMATOP_CUBETEXTURE, 0, 0, 0 },
+   { (D3DDDIFORMAT)MAKEFOURCC('A','T','I','2'), FORMATOP_TEXTURE | FORMATOP_VOLUMETEXTURE | FORMATOP_CUBETEXTURE, 0, 0, 0 },
    { D3DDDIFMT_YUY2, FORMATOP_OFFSCREENPLAIN | FORMATOP_CONVERT_TO_ARGB, 0, 0, 0 },
    { D3DDDIFMT_UYVY, FORMATOP_OFFSCREENPLAIN | FORMATOP_CONVERT_TO_ARGB, 0, 0, 0 },
    { (D3DDDIFORMAT)MAKEFOURCC('N','V','1','2'), FORMATOP_OFFSCREENPLAIN | FORMATOP_CONVERT_TO_ARGB, 0, 0, 0 },
@@ -3501,6 +4964,243 @@ FillD3DCaps9(D3DCAPS9 *c)
                   D3DDTCAPS_FLOAT16_2 | D3DDTCAPS_FLOAT16_4;
 }
 
+/* ---- Legacy DirectDraw / D3D3-D3D7 HAL Caps ABI (matches d3dnthal.h / d3dcaps.h) ---- */
+
+struct D3D9LegacyTransformCaps {
+   DWORD dwSize;
+   DWORD dwCaps;
+};
+
+struct D3D9LegacyLightingCaps {
+   DWORD dwSize;
+   DWORD dwCaps;
+   DWORD dwLightingModel;
+   DWORD dwNumLights;
+};
+
+struct D3D9LegacyPrimCaps {
+   DWORD dwSize;
+   DWORD dwMiscCaps;
+   DWORD dwRasterCaps;
+   DWORD dwZCmpCaps;
+   DWORD dwSrcBlendCaps;
+   DWORD dwDestBlendCaps;
+   DWORD dwAlphaCmpCaps;
+   DWORD dwShadeCaps;
+   DWORD dwTextureCaps;
+   DWORD dwTextureFilterCaps;
+   DWORD dwTextureBlendCaps;
+   DWORD dwTextureAddressCaps;
+   DWORD dwStippleWidth;
+   DWORD dwStippleHeight;
+};
+
+struct D3D9LegacyDeviceDescV1 {
+   DWORD dwSize;
+   DWORD dwFlags;
+   DWORD dcmColorModel;
+   DWORD dwDevCaps;
+   D3D9LegacyTransformCaps dtcTransformCaps;
+   BOOL bClipping;
+   D3D9LegacyLightingCaps dlcLightingCaps;
+   D3D9LegacyPrimCaps dpcLineCaps;
+   D3D9LegacyPrimCaps dpcTriCaps;
+   DWORD dwDeviceRenderBitDepth;
+   DWORD dwDeviceZBufferBitDepth;
+   DWORD dwMaxBufferSize;
+   DWORD dwMaxVertexCount;
+};
+
+struct D3D9LegacyGlobalDriverData {
+   DWORD dwSize;
+   D3D9LegacyDeviceDescV1 hwCaps;
+   DWORD dwNumVertices;
+   DWORD dwNumClipVertices;
+   DWORD dwNumTextureFormats;
+   void *lpTextureFormats;
+};
+
+struct D3D9LegacyExtCaps {
+   DWORD dwSize;
+   DWORD dwMinTextureWidth, dwMaxTextureWidth;
+   DWORD dwMinTextureHeight, dwMaxTextureHeight;
+   DWORD dwMinStippleWidth, dwMaxStippleWidth;
+   DWORD dwMinStippleHeight, dwMaxStippleHeight;
+   /* DX6 */
+   DWORD dwMaxTextureRepeat;
+   DWORD dwMaxTextureAspectRatio;
+   DWORD dwMaxAnisotropy;
+   float dvGuardBandLeft;
+   float dvGuardBandTop;
+   float dvGuardBandRight;
+   float dvGuardBandBottom;
+   float dvExtentsAdjust;
+   DWORD dwStencilCaps;
+   DWORD dwFVFCaps;
+   DWORD dwTextureOpCaps;
+   WORD wMaxTextureBlendStages;
+   WORD wMaxSimultaneousTextures;
+   /* DX7 */
+   DWORD dwMaxActiveLights;
+   float dvMaxVertexW;
+   WORD wMaxUserClipPlanes;
+   WORD wMaxVertexBlendMatrices;
+   DWORD dwVertexProcessingCaps;
+   DWORD dwReserved1;
+   DWORD dwReserved2;
+   DWORD dwReserved3;
+   DWORD dwReserved4;
+};
+
+static_assert(sizeof(D3D9LegacyDeviceDescV1) == 172, "D3DNTHALDEVICEDESC_V1 ABI size mismatch");
+
+struct D3D9LegacyPixelFormat {
+   DWORD dwSize;
+   DWORD dwFlags;
+   DWORD dwFourCC;
+   DWORD dwRGBBitCount;
+   DWORD dwRBitMask;
+   DWORD dwGBitMask;
+   DWORD dwBBitMask;
+   DWORD dwRGBAlphaBitMask;
+};
+
+struct D3D9LegacySurfaceDesc {
+   DWORD dwSize;
+   DWORD dwFlags;
+   DWORD dwHeight;
+   DWORD dwWidth;
+   DWORD lPitch;
+   DWORD dwBackBufferCount;
+   DWORD dwMipMapCount;
+   DWORD dwAlphaBitDepth;
+   DWORD dwReserved;
+   void *lpSurface;
+   DWORD ddckCKDestOverlay[2];
+   DWORD ddckCKDestBlt[2];
+   DWORD ddckCKSrcOverlay[2];
+   DWORD ddckCKSrcBlt[2];
+   D3D9LegacyPixelFormat ddpfPixelFormat;
+   DWORD ddsCaps;
+};
+
+static D3D9LegacySurfaceDesc kLegacyTexFormats[6];
+static bool kLegacyTexFormatsReady = false;
+
+static void
+InitLegacyTexFormats(void)
+{
+   if (kLegacyTexFormatsReady) return;
+   memset(kLegacyTexFormats, 0, sizeof(kLegacyTexFormats));
+   auto setRgb = [&](int idx, DWORD flags, DWORD bpp, DWORD rm, DWORD gm, DWORD bm, DWORD am) {
+      kLegacyTexFormats[idx].dwSize = sizeof(D3D9LegacySurfaceDesc);
+      kLegacyTexFormats[idx].dwFlags = 0x00001000u; /* DDSD_PIXELFORMAT */
+      kLegacyTexFormats[idx].ddpfPixelFormat.dwSize = sizeof(D3D9LegacyPixelFormat);
+      kLegacyTexFormats[idx].ddpfPixelFormat.dwFlags = flags;
+      kLegacyTexFormats[idx].ddpfPixelFormat.dwRGBBitCount = bpp;
+      kLegacyTexFormats[idx].ddpfPixelFormat.dwRBitMask = rm;
+      kLegacyTexFormats[idx].ddpfPixelFormat.dwGBitMask = gm;
+      kLegacyTexFormats[idx].ddpfPixelFormat.dwBBitMask = bm;
+      kLegacyTexFormats[idx].ddpfPixelFormat.dwRGBAlphaBitMask = am;
+   };
+   auto setFourCC = [&](int idx, DWORD fourcc) {
+      kLegacyTexFormats[idx].dwSize = sizeof(D3D9LegacySurfaceDesc);
+      kLegacyTexFormats[idx].dwFlags = 0x00001000u; /* DDSD_PIXELFORMAT */
+      kLegacyTexFormats[idx].ddpfPixelFormat.dwSize = sizeof(D3D9LegacyPixelFormat);
+      kLegacyTexFormats[idx].ddpfPixelFormat.dwFlags = 0x00000004u; /* DDPF_FOURCC */
+      kLegacyTexFormats[idx].ddpfPixelFormat.dwFourCC = fourcc;
+   };
+   setRgb(0, 0x00000041u /* RGB|ALPHAPIXELS */, 32, 0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0xFF000000u);
+   setRgb(1, 0x00000040u /* RGB */,             32, 0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0x00000000u);
+   setRgb(2, 0x00000040u /* RGB */,             16, 0x0000F800u, 0x000007E0u, 0x0000001Fu, 0x00000000u);
+   setFourCC(3, MAKEFOURCC('D','X','T','1'));
+   setFourCC(4, MAKEFOURCC('D','X','T','3'));
+   setFourCC(5, MAKEFOURCC('D','X','T','5'));
+   kLegacyTexFormatsReady = true;
+}
+
+static void
+FillD3D3GlobalDriverData(D3D9LegacyGlobalDriverData *g, UINT outSize)
+{
+   InitLegacyTexFormats();
+   D3DCAPS9 c9;
+   FillD3DCaps9(&c9);
+   memset(g, 0, sizeof(*g));
+   g->dwSize = MIN2(outSize, (UINT)sizeof(*g));
+
+   D3D9LegacyDeviceDescV1 &hw = g->hwCaps;
+   hw.dwSize = sizeof(hw);
+   hw.dwFlags = 0x000001FFu; /* D3DDD_COLORMODEL..MAXVERTEXCOUNT */
+   hw.dcmColorModel = 2u;    /* D3DCOLOR_RGB */
+   hw.dwDevCaps = c9.DevCaps;
+   hw.dtcTransformCaps.dwSize = sizeof(hw.dtcTransformCaps);
+   hw.dtcTransformCaps.dwCaps = 1u; /* D3DTRANSFORMCAPS_CLIP */
+   hw.bClipping = TRUE;
+   hw.dlcLightingCaps.dwSize = sizeof(hw.dlcLightingCaps);
+   hw.dlcLightingCaps.dwCaps = 7u;  /* POINT | SPOT | DIRECTIONAL */
+   hw.dlcLightingCaps.dwLightingModel = 1u; /* D3DLIGHTINGMODEL_RGB */
+   hw.dlcLightingCaps.dwNumLights = 8u;
+
+   auto fillPrim = [&](D3D9LegacyPrimCaps &pc) {
+      pc.dwSize = sizeof(pc);
+      pc.dwMiscCaps = c9.PrimitiveMiscCaps;
+      pc.dwRasterCaps = c9.RasterCaps;
+      pc.dwZCmpCaps = c9.ZCmpCaps;
+      pc.dwSrcBlendCaps = c9.SrcBlendCaps;
+      pc.dwDestBlendCaps = c9.DestBlendCaps;
+      pc.dwAlphaCmpCaps = c9.AlphaCmpCaps;
+      pc.dwShadeCaps = c9.ShadeCaps;
+      pc.dwTextureCaps = c9.TextureCaps;
+      pc.dwTextureFilterCaps = c9.TextureFilterCaps | 0x3Fu; /* legacy NEAREST..LINEARMIPLINEAR */
+      pc.dwTextureBlendCaps = 0xFFu; /* DECAL..ADD */
+      pc.dwTextureAddressCaps = c9.TextureAddressCaps;
+      pc.dwStippleWidth = 0;
+      pc.dwStippleHeight = 0;
+   };
+   fillPrim(hw.dpcLineCaps);
+   fillPrim(hw.dpcTriCaps);
+
+   hw.dwDeviceRenderBitDepth = 0x00000500u;  /* DDBD_16 | DDBD_32 */
+   hw.dwDeviceZBufferBitDepth = 0x00000500u; /* DDBD_16 | DDBD_32 */
+   hw.dwMaxBufferSize = 0;
+   hw.dwMaxVertexCount = 65535;
+   g->dwNumVertices = 0;
+   g->dwNumClipVertices = 0;
+   g->dwNumTextureFormats = (DWORD)ARRAYSIZE(kLegacyTexFormats);
+   g->lpTextureFormats = (void *)kLegacyTexFormats;
+}
+
+static void
+FillD3DLegacyExtCaps(D3D9LegacyExtCaps *e, UINT outSize)
+{
+   D3DCAPS9 c9;
+   FillD3DCaps9(&c9);
+   memset(e, 0, sizeof(*e));
+   e->dwSize = MIN2(outSize, (UINT)sizeof(*e));
+   e->dwMinTextureWidth = 1;
+   e->dwMaxTextureWidth = c9.MaxTextureWidth;
+   e->dwMinTextureHeight = 1;
+   e->dwMaxTextureHeight = c9.MaxTextureHeight;
+   e->dwMaxTextureRepeat = c9.MaxTextureRepeat;
+   e->dwMaxTextureAspectRatio = c9.MaxTextureAspectRatio;
+   e->dwMaxAnisotropy = c9.MaxAnisotropy;
+   e->dvGuardBandLeft = c9.GuardBandLeft;
+   e->dvGuardBandTop = c9.GuardBandTop;
+   e->dvGuardBandRight = c9.GuardBandRight;
+   e->dvGuardBandBottom = c9.GuardBandBottom;
+   e->dvExtentsAdjust = c9.ExtentsAdjust;
+   e->dwStencilCaps = c9.StencilCaps;
+   e->dwFVFCaps = c9.FVFCaps;
+   e->dwTextureOpCaps = c9.TextureOpCaps;
+   e->wMaxTextureBlendStages = (WORD)c9.MaxTextureBlendStages;
+   e->wMaxSimultaneousTextures = (WORD)c9.MaxSimultaneousTextures;
+   e->dwMaxActiveLights = c9.MaxActiveLights;
+   e->dvMaxVertexW = c9.MaxVertexW;
+   e->wMaxUserClipPlanes = (WORD)c9.MaxUserClipPlanes;
+   e->wMaxVertexBlendMatrices = (WORD)c9.MaxVertexBlendMatrices;
+   e->dwVertexProcessingCaps = c9.VertexProcessingCaps;
+}
+
 static HRESULT APIENTRY
 D3D9GetCaps(HANDLE hAdapter, const D3DDDIARG_GETCAPS *pData)
 {
@@ -3514,8 +5214,9 @@ D3D9GetCaps(HANDLE hAdapter, const D3DDDIARG_GETCAPS *pData)
       if (pData->pData && pData->DataSize >= sizeof(DDRAW_CAPS)) {
          DDRAW_CAPS *dc = (DDRAW_CAPS *)pData->pData;
          memset(dc, 0, sizeof(*dc));
-         dc->Caps = DDRAW_CAPS_ZBLTS | DDRAW_CAPS_BLTDEPTHFILL;
-         dc->Caps2 = DDRAW_CAPS2_FLIPINTERVAL | DDRAW_CAPS2_FLIPNOVSYNC | DDRAW_CAPS2_DYNAMICTEXTURES;
+         dc->Caps = DDRAW_CAPS_ZBLTS | DDRAW_CAPS_COLORKEY | DDRAW_CAPS_BLTDEPTHFILL;
+         dc->Caps2 = DDRAW_CAPS2_CANDROPZ16BIT | DDRAW_CAPS2_FLIPINTERVAL |
+                     DDRAW_CAPS2_FLIPNOVSYNC | DDRAW_CAPS2_DYNAMICTEXTURES;
          hr = S_OK;
       } else {
          hr = E_INVALIDARG;
@@ -3577,6 +5278,32 @@ D3D9GetCaps(HANDLE hAdapter, const D3DDDIARG_GETCAPS *pData)
       if (pData->pData && pData->DataSize > 0) {
          UINT copyBytes = MIN2(pData->DataSize, (UINT)sizeof(kD3D9Queries));
          memcpy(pData->pData, kD3D9Queries, copyBytes);
+         hr = S_OK;
+      } else {
+         hr = E_INVALIDARG;
+      }
+      break;
+
+   case D3DDDICAPS_GETD3D3CAPS:
+      if (pData->pData && pData->DataSize >= sizeof(DWORD)) {
+         D3D9LegacyGlobalDriverData gdd;
+         FillD3D3GlobalDriverData(&gdd, pData->DataSize);
+         memset(pData->pData, 0, pData->DataSize);
+         memcpy(pData->pData, &gdd, MIN2(pData->DataSize, (UINT)sizeof(gdd)));
+         hr = S_OK;
+      } else {
+         hr = E_INVALIDARG;
+      }
+      break;
+
+   case D3DDDICAPS_GETD3D5CAPS:
+   case D3DDDICAPS_GETD3D6CAPS:
+   case D3DDDICAPS_GETD3D7CAPS:
+      if (pData->pData && pData->DataSize >= sizeof(DWORD)) {
+         D3D9LegacyExtCaps ext;
+         FillD3DLegacyExtCaps(&ext, pData->DataSize);
+         memset(pData->pData, 0, pData->DataSize);
+         memcpy(pData->pData, &ext, MIN2(pData->DataSize, (UINT)sizeof(ext)));
          hr = S_OK;
       } else {
          hr = E_INVALIDARG;
@@ -3669,16 +5396,19 @@ D3D9CreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVICE *pCreate)
    dev->adapter = adapter;
    dev->hRTDevice = pCreate->hDevice;
    dev->cb = *pCreate->pCallbacks;
+   InitializeCriticalSection(&dev->dev_lock);
    InitializeSRWLock(&dev->paging_lock);
 
    dev->pipe = adapter->screen->context_create(adapter->screen, NULL, 0);
    if (!dev->pipe) {
+      DeleteCriticalSection(&dev->dev_lock);
       free(dev);
       return E_OUTOFMEMORY;
    }
    dev->cso = cso_create_context(dev->pipe, CSO_NO_VBUF);
    if (!dev->cso) {
       dev->pipe->destroy(dev->pipe);
+      DeleteCriticalSection(&dev->dev_lock);
       free(dev);
       return E_OUTOFMEMORY;
    }
@@ -3709,6 +5439,8 @@ D3D9CreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVICE *pCreate)
    dev->rs[D3DDDIRS_COLORWRITEENABLE1] = 0xFu;
    dev->rs[D3DDDIRS_COLORWRITEENABLE2] = 0xFu;
    dev->rs[D3DDDIRS_COLORWRITEENABLE3] = 0xFu;
+   dev->rs[D3DDDIRS_TEXTUREFACTOR] = 0xFFFFFFFFu;
+   D3D9UnpackColor(0xFFFFFFFFu, dev->ps_cb[D3D9_CB_AUX_BASE + 1]);
    dev->zrange.MinZ = 0.0f;
    dev->zrange.MaxZ = 1.0f;
 
@@ -3721,8 +5453,30 @@ D3D9CreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVICE *pCreate)
       dev->samp[i].mip_filter = D3DTEXF_NONE;
       dev->samp[i].max_aniso = 1;
    }
-   dev->tss[0][D3DDDITSS_COLOROP] = D3DTOP_MODULATE;
-   dev->tss[0][D3DDDITSS_ALPHAOP] = D3DTOP_SELECTARG1;
+   for (unsigned i = 0; i < D3D9_MAX_VS_SAMPLERS; ++i) {
+      dev->vs_samp[i].addr_u = D3DTADDRESS_WRAP;
+      dev->vs_samp[i].addr_v = D3DTADDRESS_WRAP;
+      dev->vs_samp[i].addr_w = D3DTADDRESS_WRAP;
+      dev->vs_samp[i].mag_filter = D3DTEXF_POINT;
+      dev->vs_samp[i].min_filter = D3DTEXF_POINT;
+      dev->vs_samp[i].mip_filter = D3DTEXF_NONE;
+      dev->vs_samp[i].max_aniso = 1;
+   }
+   for (unsigned s = 0; s < 8; ++s) {
+      dev->tss[s][D3DDDITSS_COLOROP] = (s == 0) ? D3DTOP_MODULATE : D3DTOP_DISABLE;
+      dev->tss[s][D3DDDITSS_COLORARG1] = D3DTA_TEXTURE;
+      dev->tss[s][D3DDDITSS_COLORARG2] = D3DTA_CURRENT;
+      dev->tss[s][D3DDDITSS_COLORARG0] = D3DTA_CURRENT;
+      dev->tss[s][D3DDDITSS_ALPHAOP] = (s == 0) ? D3DTOP_SELECTARG1 : D3DTOP_DISABLE;
+      dev->tss[s][D3DDDITSS_ALPHAARG1] = D3DTA_TEXTURE;
+      dev->tss[s][D3DDDITSS_ALPHAARG2] = D3DTA_CURRENT;
+      dev->tss[s][D3DDDITSS_ALPHAARG0] = D3DTA_CURRENT;
+      dev->tss[s][D3DDDITSS_TEXCOORDINDEX] = s;
+      dev->tss[s][D3DDDITSS_RESULTARG] = D3DTA_CURRENT;
+      dev->tss[s][D3DDDITSS_CONSTANT] = 0xFFFFFFFFu;
+      if (s < D3D9_FFP_PS_MAX_STAGES)
+         D3D9UnpackColor(0xFFFFFFFFu, dev->ps_cb[D3D9_CB_AUX_BASE + 2 + s]);
+   }
 
    Mat4Identity(dev->mat_world);
    Mat4Identity(dev->mat_view);
@@ -3736,6 +5490,8 @@ D3D9CreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVICE *pCreate)
    dev->rast_dirty = true;
    dev->samp_dirty = true;
    dev->tex_dirty = true;
+   dev->vs_samp_dirty = true;
+   dev->vs_tex_dirty = true;
    dev->vs_cb_dirty = true;
    dev->ps_cb_dirty = true;
 
@@ -3757,11 +5513,15 @@ D3D9CreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVICE *pCreate)
    f->pfnDrawTriPatch = D3D9DrawTriPatch;
    f->pfnDrawPrimitive2 = D3D9DrawPrimitive2;
    f->pfnDrawIndexedPrimitive2 = D3D9DrawIndexedPrimitive2;
-#if (D3D_UMD_INTERFACE_VERSION < D3D_UMD_INTERFACE_VERSION_WIN8)
-   f->pfnVolBlt = D3D9VolBlt;
-   f->pfnBufBlt = D3D9BufBlt;
-   f->pfnTexBlt = D3D9TexBlt;
-#endif
+   /* WDDM 1.2+/1.3+ strictly enforces mutual exclusion between legacy
+    * (VolBlt/BufBlt/TexBlt/CreateResource/Present/Flush) and v1/v2 entry points. */
+   const bool useLegacyWin7 = (pCreate->Version < D3D_UMD_INTERFACE_VERSION_WIN8);
+   const bool useLegacyWddm12 = (pCreate->Version < D3D_UMD_INTERFACE_VERSION_WDDM1_3);
+   if (useLegacyWin7) {
+      f->pfnVolBlt = D3D9VolBlt;
+      f->pfnBufBlt = D3D9BufBlt;
+      f->pfnTexBlt = D3D9TexBlt;
+   }
    f->pfnStateSet = D3D9StateSet;
    f->pfnSetPriority = D3D9SetPriority;
    f->pfnClear = D3D9Clear;
@@ -3780,15 +5540,15 @@ D3D9CreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVICE *pCreate)
    f->pfnGetInfo = D3D9GetInfo;
    f->pfnLock = D3D9Lock;
    f->pfnUnlock = D3D9Unlock;
-#if (D3D_UMD_INTERFACE_VERSION < D3D_UMD_INTERFACE_VERSION_WIN8)
-   f->pfnCreateResource = D3D9CreateResource;
-#endif
+   if (useLegacyWin7) {
+      f->pfnCreateResource = D3D9CreateResource;
+   }
    f->pfnDestroyResource = D3D9DestroyResource;
    f->pfnSetDisplayMode = D3D9SetDisplayMode;
-#if (D3D_UMD_INTERFACE_VERSION < D3D_UMD_INTERFACE_VERSION_WDDM1_3)
-   f->pfnPresent = D3D9Present;
-   f->pfnFlush = D3D9Flush;
-#endif
+   if (useLegacyWddm12) {
+      f->pfnPresent = D3D9Present;
+      f->pfnFlush = D3D9Flush;
+   }
    f->pfnCreateVertexShaderFunc = D3D9CreateVertexShaderFunc;
    f->pfnDeleteVertexShaderFunc = D3D9DeleteVertexShaderFunc;
    f->pfnSetVertexShaderFunc = D3D9SetVertexShaderFunc;
@@ -3827,21 +5587,25 @@ D3D9CreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVICE *pCreate)
    f->pfnResolveSharedResource = D3D9ResolveSharedResource;
 #endif
 #if (D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN8)
-   f->pfnVolBlt1 = D3D9VolBlt1;
-   f->pfnBufBlt1 = D3D9BufBlt1;
-   f->pfnTexBlt1 = D3D9TexBlt1;
+   if (!useLegacyWin7) {
+      f->pfnVolBlt1 = D3D9VolBlt1;
+      f->pfnBufBlt1 = D3D9BufBlt1;
+      f->pfnTexBlt1 = D3D9TexBlt1;
+      f->pfnCreateResource2 = D3D9CreateResource2;
+   }
    f->pfnDiscard = D3D9Discard;
    f->pfnOfferResources = D3D9OfferResources;
    f->pfnReclaimResources = D3D9ReclaimResources;
    f->pfnCheckDirectFlipSupport = D3D9CheckDirectFlipSupport;
-   f->pfnCreateResource2 = D3D9CreateResource2;
 #endif
 #if (D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM1_3)
-   f->pfnFlush1 = D3D9Flush1;
+   if (!useLegacyWddm12) {
+      f->pfnFlush1 = D3D9Flush1;
+      f->pfnPresent1 = D3D9Present1;
+   }
    f->pfnCheckCounterInfo = D3D9CheckCounterInfo;
    f->pfnCheckCounter = D3D9CheckCounter;
    f->pfnUpdateSubresourceUP = D3D9UpdateSubresourceUP;
-   f->pfnPresent1 = D3D9Present1;
    f->pfnCheckPresentDurationSupport = D3D9CheckPresentDurationSupport;
    f->pfnSetMarker = D3D9SetMarker;
    f->pfnSetMarkerMode = D3D9SetMarkerMode;

@@ -165,12 +165,6 @@ static bool RefreshThermalGate(MTK_WDDM_DEVICE_EXTENSION *adapter, UINT32 powerM
         .Sensor = {.Size = sizeof(temperature), .Version = 2, .Status = MtkGpuThermalNotSampling}
     };
     QueryThermalCallback(MTK_GPU_THERMAL_CALLBACK, &temperature);
-    if (temperature.Sensor.Status != MtkGpuThermalValid) {
-        temperature = (MTK_GPU_THERMAL_TIMED_SAMPLE){
-            .Sensor = {.Size = sizeof(temperature), .Version = 2, .Status = MtkGpuThermalNotSampling}
-        };
-        QueryThermalCallback(MTK_GPU_THERMAL_CALLBACK_COMPAT, &temperature);
-    }
 
     const UINT64 now = KeQueryPerformanceCounter(NULL).QuadPart;
     KIRQL irql;

@@ -137,7 +137,7 @@ function Resolve-MaliToolchain {
         $projRoot   = Split-Path -Parent $repoRoot            # parent of the repo
         foreach ($c in @(
             (Join-Path $repoRoot 'external\wdk'),
-            (Join-Path $projRoot 'edk2-UEFI-mtk\.cache\p13001l-port\windows-wdk\extracted\c'))) {
+            (Join-Path $projRoot 'wdk\extracted\c'))) {
             if ($c -and (Test-Path -LiteralPath (Join-Path $c 'Include'))) { $wdk = $c; break }
         }
     }

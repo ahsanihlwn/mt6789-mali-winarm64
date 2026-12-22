@@ -786,6 +786,12 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
          SetError(hDevice, hr);
          return;
       }
+   } else if (pCreateResource->MiscFlags & 0x00000800u /* SHARED_NTHANDLE */) {
+      const HRESULT hr = CreateSharedBgra(CastDevice(hDevice), pCreateResource, &templat,
+                                          pResource, hRTResource.handle);
+      if (FAILED(hr)) {
+         pResource->resource = screen->resource_create(screen, &templat);
+      }
    } else if (pCreateResource->BindFlags & D3D10_DDI_BIND_PRESENT) {
       const HRESULT hr = CreateSharedBgra(CastDevice(hDevice), pCreateResource, &templat,
                                           pResource, hRTResource.handle);
