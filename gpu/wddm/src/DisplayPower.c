@@ -79,16 +79,29 @@ VOID MaliDisplayPowerStop(MALI_DISPLAY_POWER *power)
     KeLeaveCriticalRegion();
 }
 
+static NTSTATUS NTAPI MaliDisplayPowerQueryComplete(
+    PDEVICE_OBJECT deviceObject, PIRP irp, PVOID context)
+{
+    UNREFERENCED_PARAMETER(deviceObject);
+    UNREFERENCED_PARAMETER(irp);
+    KeSetEvent((PKEVENT)context, IO_NO_INCREMENT, FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
 static NTSTATUS MaliDisplayPowerQueryInterface(PDEVICE_OBJECT target, MTK_DISPLAY_POWER_INTERFACE_V1 *iface)
 {
-    KEVENT complete;
-    IO_STATUS_BLOCK result = {0};
-    KeInitializeEvent(&complete, NotificationEvent, FALSE);
-    PIRP irp = IoBuildSynchronousFsdRequest(IRP_MJ_PNP, target, NULL, 0, NULL, &complete, &result);
+    if (!target || target->StackSize <= 0 || !iface)
+        return STATUS_INVALID_PARAMETER;
+
+    PIRP irp = IoAllocateIrp(target->StackSize, FALSE);
     if (!irp)
         return STATUS_INSUFFICIENT_RESOURCES;
 
+    KEVENT complete;
+    KeInitializeEvent(&complete, NotificationEvent, FALSE);
+
     PIO_STACK_LOCATION stack = IoGetNextIrpStackLocation(irp);
+    stack->MajorFunction = IRP_MJ_PNP;
     stack->MinorFunction = IRP_MN_QUERY_INTERFACE;
     stack->Parameters.QueryInterface.InterfaceType = &MaliDisplayPowerQueryGuid;
     stack->Parameters.QueryInterface.Size = sizeof(*iface);
@@ -96,11 +109,15 @@ static NTSTATUS MaliDisplayPowerQueryInterface(PDEVICE_OBJECT target, MTK_DISPLA
     stack->Parameters.QueryInterface.Interface = (PINTERFACE)iface;
     stack->Parameters.QueryInterface.InterfaceSpecificData = NULL;
     irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+    irp->IoStatus.Information = 0;
+
+    IoSetCompletionRoutine(irp, MaliDisplayPowerQueryComplete, &complete, TRUE, TRUE, TRUE);
     NTSTATUS status = IoCallDriver(target, irp);
     if (status == STATUS_PENDING) {
         KeWaitForSingleObject(&complete, Executive, KernelMode, FALSE, NULL);
-        status = result.Status;
+        status = irp->IoStatus.Status;
     }
+    IoFreeIrp(irp);
     return status;
 }
 

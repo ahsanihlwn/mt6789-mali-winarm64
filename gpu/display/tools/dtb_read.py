@@ -3,8 +3,7 @@
 
 Used to pull the *panel configuration* out of a stock MT6789 device tree,
 so the Windows display driver can carry the same numbers as data (the way
-the Android device tree carries them, and the way Qualcomm carries them in
-an extension INF).
+the Android device tree carries them or an extension INF supplies panel data).
 
 The stock DTB lives outside this repository (the firmware workspace keeps it
 under .cache/.../evidence/stock-contract/vendor-main.dtb). Point this script at

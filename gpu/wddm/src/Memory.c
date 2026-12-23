@@ -779,19 +779,50 @@ MtkWddmMemoryOpenAllocation(PVOID deviceContext, const DXGKARG_OPENALLOCATION *a
 }
 
 #ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
-static const MALI_WDDM_OPEN_ALLOCATION *
-MaliWddmCheckOpenAlloc(const MTK_WDDM_LOGICAL_DEVICE *device, HANDLE handle)
+static BOOLEAN
+MaliIsKernelStructReadable(const VOID *ptr, SIZE_T size)
 {
-    if (!handle)
-        return NULL;
-#if defined(_KERNEL_MODE) && defined(_M_ARM64)
-    if (!MmIsAddressValid(handle))
-        return NULL;
+    if (!ptr || !size)
+        return FALSE;
+#if defined(_KERNEL_MODE)
+    const UINT_PTR start = (UINT_PTR)ptr;
+    if (start < (UINT_PTR)MmSystemRangeStart || (start & (sizeof(PVOID) - 1u)) != 0 ||
+        start > MAXUINT_PTR - size)
+        return FALSE;
+    const UINT_PTR end = start + size - 1u;
+    for (UINT_PTR page = start & ~(UINT_PTR)(PAGE_SIZE - 1u); ; page += PAGE_SIZE) {
+        if (!MmIsAddressValid((PVOID)page))
+            return FALSE;
+        if (page >= (end & ~(UINT_PTR)(PAGE_SIZE - 1u)))
+            break;
+    }
 #endif
+    return TRUE;
+}
+
+static BOOLEAN
+MaliWddmLookupOpenAlloc(const MTK_WDDM_LOGICAL_DEVICE *device, HANDLE handle,
+                        MALI_WDDM_OPEN_ALLOCATION *out)
+{
+    if (!device || !handle || !out)
+        return FALSE;
+#if defined(MALI_WDDM_STARTUP_TRACE_ETW_ONLY)
+    /* Look up the handle identity under the device's open-allocation list lock
+     * instead of dereferencing an unvalidated union operand (prevents ARM64
+     * PAN 0xC0000005 / 0x3B crashes and concurrent CloseAllocation UAF). */
+    if (KeGetCurrentIrql() <= APC_LEVEL) {
+        if (!MaliWddmFindTraceAllocation((MTK_WDDM_LOGICAL_DEVICE *)device, handle, out))
+            return FALSE;
+        return out->Magic == MALI_OPEN_MAGIC && out->Device == device && out->Allocation != 0;
+    }
+#endif
+    if (!MaliIsKernelStructReadable(handle, sizeof(*out)))
+        return FALSE;
     const MALI_WDDM_OPEN_ALLOCATION *opened = (const MALI_WDDM_OPEN_ALLOCATION *)handle;
     if (opened->Magic != MALI_OPEN_MAGIC || opened->Device != device || !opened->Allocation)
-        return NULL;
-    return opened;
+        return FALSE;
+    *out = *opened;
+    return TRUE;
 }
 
 static MALI_WDDM_ALLOCATION *MaliWddmGetPresentAllocation(const MTK_WDDM_LOGICAL_DEVICE *device,
@@ -1014,7 +1045,7 @@ MaliWddmBuildPresentRotateBlt(const MTK_WDDM_LOGICAL_DEVICE *device, DXGKARG_PRE
         return STATUS_NOT_SUPPORTED;
     }
     if (!args->pDmaBuffer || !args->pDmaBufferPrivateData || !args->pAllocationInfo ||
-        !args->DmaBufferGpuVirtualAddress) {
+        !args->DmaBufferGpuVirtualAddress || (args->SubRectCnt && !args->pDstSubRects)) {
         if (mutAdapter)
             mutAdapter->DispDiag.LastPresentDetail = detail | (11u << 8);
         return STATUS_INVALID_PARAMETER;
@@ -1023,10 +1054,14 @@ MaliWddmBuildPresentRotateBlt(const MTK_WDDM_LOGICAL_DEVICE *device, DXGKARG_PRE
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
 
     const DXGK_PRESENTALLOCATIONINFO *info = args->pAllocationInfo;
+    MALI_WDDM_OPEN_ALLOCATION srcOpenCopy = {0};
+    MALI_WDDM_OPEN_ALLOCATION dstOpenCopy = {0};
     const MALI_WDDM_OPEN_ALLOCATION *srcOpen =
-        MaliWddmCheckOpenAlloc(device, info[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation);
+        MaliWddmLookupOpenAlloc(device, info[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation, &srcOpenCopy)
+            ? &srcOpenCopy : NULL;
     const MALI_WDDM_OPEN_ALLOCATION *dstOpen =
-        MaliWddmCheckOpenAlloc(device, info[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation);
+        MaliWddmLookupOpenAlloc(device, info[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation, &dstOpenCopy)
+            ? &dstOpenCopy : NULL;
     const UINT64 srcVa = srcOpen ? info[DXGK_PRESENT_SOURCE_INDEX].AllocationVirtualAddress : 0ull;
     const UINT64 dstVa = dstOpen ? info[DXGK_PRESENT_DESTINATION_INDEX].AllocationVirtualAddress : 0ull;
     if (srcOpen && dstOpen)
@@ -1289,22 +1324,25 @@ NTSTATUS MaliWddmValidateDirectPresent(const MTK_WDDM_LOGICAL_DEVICE *device, DX
         return STATUS_NOT_SUPPORTED;
     }
 
+    MALI_WDDM_OPEN_ALLOCATION openedCopy = {0};
     const MALI_WDDM_OPEN_ALLOCATION *opened = NULL;
     UINT segId = 0;
-    const DXGK_ALLOCATIONLIST *srcList = &args->pAllocationList[DXGK_PRESENT_SOURCE_INDEX];
-    opened = MaliWddmCheckOpenAlloc(device, srcList->hDeviceSpecificAllocation);
-    if (opened) {
-        detail |= (1u << 16);
-        segId = srcList->SegmentId;
-        if (args->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation)
+    /* WDDM 2.9 (VirtualAddressingSupported=TRUE) populates pAllocationInfo first;
+     * probe pAllocationInfo before falling back to legacy pAllocationList. */
+    const DXGK_PRESENTALLOCATIONINFO *srcInfo = &args->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX];
+    if (MaliWddmLookupOpenAlloc(device, srcInfo->hDeviceSpecificAllocation, &openedCopy)) {
+        opened = &openedCopy;
+        detail |= (1u << 17);
+        segId = srcInfo->SegmentId;
+        if (args->pAllocationInfo[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation)
             detail |= (1u << 19);
     } else {
-        const DXGK_PRESENTALLOCATIONINFO *srcInfo = &args->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX];
-        opened = MaliWddmCheckOpenAlloc(device, srcInfo->hDeviceSpecificAllocation);
-        if (opened) {
-            detail |= (1u << 17);
-            segId = srcInfo->SegmentId;
-            if (args->pAllocationInfo[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation)
+        const DXGK_ALLOCATIONLIST *srcList = &args->pAllocationList[DXGK_PRESENT_SOURCE_INDEX];
+        if (MaliWddmLookupOpenAlloc(device, srcList->hDeviceSpecificAllocation, &openedCopy)) {
+            opened = &openedCopy;
+            detail |= (1u << 16);
+            segId = srcList->SegmentId;
+            if (args->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation)
                 detail |= (1u << 19);
         }
     }
@@ -1341,8 +1379,14 @@ MtkWddmMemoryCloseAllocation(PVOID deviceContext, IN_CONST_PDXGKARG_CLOSEALLOCAT
     for (UINT i = 0; i < args->NumAllocations; ++i) {
         const MALI_WDDM_OPEN_ALLOCATION *opened = args->pOpenHandleList[i];
 
+#ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
+        if (!MaliIsKernelStructReadable(opened, sizeof(*opened)) ||
+            opened->Magic != MALI_OPEN_MAGIC || opened->Device != deviceContext)
+            return STATUS_INVALID_HANDLE;
+#else
         if (!opened || opened->Magic != MALI_OPEN_MAGIC || opened->Device != deviceContext)
             return STATUS_INVALID_HANDLE;
+#endif
     }
     for (UINT i = 0; i < args->NumAllocations; ++i) {
         MALI_WDDM_OPEN_ALLOCATION *opened = args->pOpenHandleList[i];

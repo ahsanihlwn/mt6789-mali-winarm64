@@ -1,8 +1,8 @@
-# ARM Mali-G57 MC2 (MT6789 / Helio G99) ALL-IN 6-API WDDM Driver for Windows 11 ARM64
+# ARM Mali-G57 MC2 (MediaTek MT6789) ALL-IN 6-API WDDM Driver for Windows 11 ARM64
 
 This repo started out as a bare-metal MMIO bring-up experiment where display output and shaders were marked "out of scope." It went way past that.
 
-Today this is a full **WDDM 2.9 display + 6-API 3D/compute driver (`0.2.146.55`)** running natively on Windows 11 ARM64 (tested on the itel VistaTab 30 Pro / MediaTek MT6789 / Mali-G57 MC2 Valhall `0x90930010`), replacing Microsoft Basic Display Adapter completely. Everything registers cleanly from a single DriverStore INF (`RennsProject_arm_mali.inf`) with **zero `System32` file patching** across **ARM64**, **x64**, and **32-bit x86 WoW64**.
+Today this is a full **WDDM 2.9 display + 6-API 3D/compute driver (`0.2.146.56`)** running natively on Windows 11 ARM64 (tested on the itel VistaTab 30 Pro / MediaTek MT6789 / Mali-G57 MC2 Valhall `0x90930010`), replacing Microsoft Basic Display Adapter completely. Everything registers cleanly from a single DriverStore INF (`RennsProject_arm_mali.inf`) with **zero `System32` file patching** across **ARM64**, **x64**, and **32-bit x86 WoW64**.
 
 ![Task Manager GPU 0 - ARM Mali-G57 MC2](screenshots/taskmgr-gpu.png)
 
@@ -18,6 +18,7 @@ Today this is a full **WDDM 2.9 display + 6-API 3D/compute driver (`0.2.146.55`)
   - Real **LVTS die temperature** and LPDDR4X-4266 memory bandwidth telemetry exposed to Windows Task Manager and WDDM 2.4+ perf queries, plus companion PCIe telemetry view (`gpu/pcie-view/`).
   - **2×2 Bilinear Upright Landscape `MaliCapture`:** 95-instruction Valhall v9 compute scaler (`capture-scale.vasm`) with pre-DMA `KeFlushIoBuffers`, fault-fuse protection, and WDDM path-independent `Rotate270`, verified at `1920x1200` (1:1 bit-exact), `960x600`, and `1280x720` with zero dropped frames.
   - Windowed non-primary GPU-VA Present BitBlt with sRGB/BGRX support (`Memory.c`), fixing invisible Flutter/ANGLE windows (such as RustDesk).
+  - Hardened early-boot rotation & `DxgkDdiPresent` safety (`0.2.146.56` KMD): locked handle-list lookup (`PresentTraceAllocations`) with `pAllocationInfo`-first probing (eliminating ARM64 PAN `0x3B` faults from unvalidated union reads), multi-page kernel-range validation + `RootMirrorLock` spinlock in `Adapter.c`, and non-threaded `IoAllocateIrp` + completion routine for `IRP_MN_QUERY_INTERFACE` in `DisplayPower.c`.
 
 - **Global Native Direct3D 9 / D3D9Ex SM 3.0 & DirectDraw (`gpu/umd-d3d10/`)**
   - Native WDDM 2.1 D3D9/D3D9Ex user-mode driver (`OpenAdapter` in Slot `[0]`) across **ARM64, x64, and x86 WoW64** — zero `System32\d3d9.dll` modification.
@@ -96,8 +97,8 @@ powershell -ExecutionPolicy Bypass -File gpu\display\tools\build-disp-soc-test.p
 powershell -ExecutionPolicy Bypass -File gpu\wddm\tools\build-wddm.ps1 `
     -StartOnce -StartupTrace -StartupTraceEtwOnly `
     -DisplayControl -DirectDisplayControl -ColdDisplayProbe `
-    -DisplayPowerClient -PagingCopy -PresentResidency -ClockLoadProbe -Mt6789Dvfs `
-    -FileVersion 0.2.146.55
+    -DisplayPowerClient -PresentResidency -ClockLoadProbe -Mt6789Dvfs `
+    -FileVersion 0.2.146.56
 ```
 
 > **Note when updating on a live desktop:** Install the WDDM display driver deferred (`DiInstallDriverW` with deferred flag or Device Manager update) followed by a reboot. Live-restarting an active WDDM display miniport while DWM is running will bugcheck (`0x3B`).

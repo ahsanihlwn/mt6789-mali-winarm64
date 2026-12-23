@@ -765,6 +765,7 @@ struct _MTK_WDDM_PROCESS {
     volatile LONG References;
     BOOLEAN DesktopCompositor;
 #ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
+    KSPIN_LOCK RootMirrorLock;
     UINT64 RootAddress;
     UINT64 RootMirror[MALI_JOB_ROOT_ENTRIES];
     BOOLEAN HasRootMirror;
@@ -775,9 +776,31 @@ struct _MTK_WDDM_PROCESS {
 };
 
 #ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
+static BOOLEAN
+MaliIsProcessReadable(const VOID *ptr)
+{
+    if (!ptr)
+        return FALSE;
+#if defined(_KERNEL_MODE)
+    const UINT_PTR start = (UINT_PTR)ptr;
+    const SIZE_T size = sizeof(MTK_WDDM_PROCESS);
+    if (start < (UINT_PTR)MmSystemRangeStart || (start & (sizeof(PVOID) - 1u)) != 0 ||
+        start > MAXUINT_PTR - size)
+        return FALSE;
+    const UINT_PTR end = start + size - 1u;
+    for (UINT_PTR page = start & ~(UINT_PTR)(PAGE_SIZE - 1u); ; page += PAGE_SIZE) {
+        if (!MmIsAddressValid((PVOID)page))
+            return FALSE;
+        if (page >= (end & ~(UINT_PTR)(PAGE_SIZE - 1u)))
+            break;
+    }
+#endif
+    return TRUE;
+}
+
 VOID MaliWddmReferenceProcess(MTK_WDDM_PROCESS *Process)
 {
-    if (Process && Process->Magic == MALI_PROCESS_MAGIC)
+    if (MaliIsProcessReadable(Process) && Process->Magic == MALI_PROCESS_MAGIC)
         InterlockedIncrement(&Process->References);
 }
 
@@ -787,16 +810,19 @@ VOID MaliWddmRecordProcessRoot(const MTK_WDDM_DEVICE_EXTENSION *Adapter, HANDLE 
     MTK_WDDM_PROCESS *process = (MTK_WDDM_PROCESS *)ProcessHandle;
     if (!Adapter || !process || !RootAddress || !Table || !MaliPteAddressValid(RootAddress))
         return;
-#if defined(_KERNEL_MODE) && defined(_M_ARM64)
-    if (!MmIsAddressValid(process))
+    if (!MaliIsProcessReadable(process))
         return;
-#endif
     if (process->Magic != MALI_PROCESS_MAGIC || process->Adapter != Adapter)
         return;
-    for (UINT i = 0; i < MALI_JOB_ROOT_ENTRIES; ++i)
-        process->RootMirror[i] = Table[i];
-    process->RootAddress = RootAddress;
-    process->HasRootMirror = TRUE;
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&process->RootMirrorLock, &oldIrql);
+    if (process->Magic == MALI_PROCESS_MAGIC && process->Adapter == Adapter) {
+        for (UINT i = 0; i < MALI_JOB_ROOT_ENTRIES; ++i)
+            process->RootMirror[i] = Table[i];
+        process->RootAddress = RootAddress;
+        process->HasRootMirror = TRUE;
+    }
+    KeReleaseSpinLock(&process->RootMirrorLock, oldIrql);
 }
 
 UINT64 MaliWddmGetProcessRootAddress(const MTK_WDDM_DEVICE_EXTENSION *Adapter,
@@ -804,27 +830,41 @@ UINT64 MaliWddmGetProcessRootAddress(const MTK_WDDM_DEVICE_EXTENSION *Adapter,
 {
     if (!Adapter || !Process)
         return 0ull;
-#if defined(_KERNEL_MODE) && defined(_M_ARM64)
-    if (!MmIsAddressValid((PVOID)Process))
+    if (!MaliIsProcessReadable(Process))
         return 0ull;
-#endif
-    if (Process->Magic != MALI_PROCESS_MAGIC || Process->Adapter != Adapter ||
-        !Process->HasRootMirror || !MaliPteAddressValid(Process->RootAddress))
+    MTK_WDDM_PROCESS *mutProcess = (MTK_WDDM_PROCESS *)Process;
+    if (mutProcess->Magic != MALI_PROCESS_MAGIC || mutProcess->Adapter != Adapter)
         return 0ull;
-    return Process->RootAddress;
+    UINT64 root = 0ull;
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&mutProcess->RootMirrorLock, &oldIrql);
+    if (mutProcess->Magic == MALI_PROCESS_MAGIC && mutProcess->Adapter == Adapter &&
+        mutProcess->HasRootMirror && MaliPteAddressValid(mutProcess->RootAddress))
+        root = mutProcess->RootAddress;
+    KeReleaseSpinLock(&mutProcess->RootMirrorLock, oldIrql);
+    return root;
 }
 
 BOOLEAN MaliWddmReadProcessRoot(const MTK_WDDM_DEVICE_EXTENSION *Adapter, HANDLE ProcessHandle,
                                UINT64 ExpectedRoot, UINT64 *MirrorOut)
 {
-    const MTK_WDDM_PROCESS *process = (const MTK_WDDM_PROCESS *)ProcessHandle;
+    MTK_WDDM_PROCESS *process = (MTK_WDDM_PROCESS *)ProcessHandle;
     if (!Adapter || !process || !ExpectedRoot || !MirrorOut)
         return FALSE;
-    if (process->Magic != MALI_PROCESS_MAGIC || process->Adapter != Adapter ||
-        !process->HasRootMirror || process->RootAddress != ExpectedRoot)
+    if (!MaliIsProcessReadable(process))
         return FALSE;
-    RtlCopyMemory(MirrorOut, process->RootMirror, sizeof(process->RootMirror));
-    return TRUE;
+    if (process->Magic != MALI_PROCESS_MAGIC || process->Adapter != Adapter)
+        return FALSE;
+    BOOLEAN ok = FALSE;
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&process->RootMirrorLock, &oldIrql);
+    if (process->Magic == MALI_PROCESS_MAGIC && process->Adapter == Adapter &&
+        process->HasRootMirror && process->RootAddress == ExpectedRoot) {
+        RtlCopyMemory(MirrorOut, process->RootMirror, sizeof(process->RootMirror));
+        ok = TRUE;
+    }
+    KeReleaseSpinLock(&process->RootMirrorLock, oldIrql);
+    return ok;
 }
 #endif
 
@@ -866,6 +906,9 @@ MaliWddmCreateProcess(IN_CONST_HANDLE adapter, INOUT_PDXGKARG_CREATEPROCESS args
     process->Magic = MALI_PROCESS_MAGIC;
     process->Adapter = adapter;
     process->References = 1;
+#ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
+    KeInitializeSpinLock(&process->RootMirrorLock);
+#endif
 #if defined(MALI_WDDM_DIRECT_DISPLAY_CONTROL) && defined(MALI_WDDM_STARTUP_TRACE_ETW_ONLY)
     static volatile LONG64 presentProcessSerial;
     process->PresentTraceId = InterlockedIncrement64(&presentProcessSerial);
