@@ -97,7 +97,7 @@ powershell -ExecutionPolicy Bypass -File gpu\display\tools\build-disp-soc-test.p
 powershell -ExecutionPolicy Bypass -File gpu\wddm\tools\build-wddm.ps1 `
     -StartOnce -StartupTrace -StartupTraceEtwOnly `
     -DisplayControl -DirectDisplayControl -ColdDisplayProbe `
-    -DisplayPowerClient -PresentResidency -ClockLoadProbe -Mt6789Dvfs `
+    -DisplayPowerClient -PagingCopy -PresentResidency -ClockLoadProbe -Mt6789Dvfs `
     -FileVersion 0.2.146.56
 ```
 
