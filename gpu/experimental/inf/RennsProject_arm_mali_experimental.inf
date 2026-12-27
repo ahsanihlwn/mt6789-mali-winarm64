@@ -1,0 +1,128 @@
+;=============================================================================
+; RennsProject_arm_mali_experimental.inf
+;
+; ISOLATED EXPERIMENTAL REFERENCE INF — DO NOT REPLACE PRODUCTION INF WITHOUT
+; FULL ON-DEVICE ROLLBACK VERIFICATION!
+;
+; Complete 7-API x 3-Architecture (ARM64 + x64 Prism + x86 WoW64) registration
+; template for ARM Mali-G57 MC2 (Valhall v9, Job Manager) on Windows 11 ARM64:
+;   - Direct3D 9Ex      : Slot [0] (mali_d3d9_exp_arm64 / _x64 / _x86)  [Native Valhall v9]
+;   - Direct3D 10/10.1  : Slot [1] (mali_d3d10_exp_arm64 / _x64 / _x86) [Native Valhall v9]
+;   - Direct3D 11/11.1  : Slot [2] (mali_d3d11_exp_arm64 / _x64 / _x86) [Native Valhall v9]
+;   - Direct3D 12       : Slot [3] (mali_d3d12_exp_arm64 / _x64 / _x86) [Native Valhall v9, DDI 0050/0022/0003]
+;   - OpenGL 4.6 (Zink) : Native ARM64 (mali_gl_arm64_exp.dll) + x64 + x86 WoW64
+;   - OpenCL 3.0 (clvk) : Native ARM64 (mali_cl_arm64_exp.dll) + x64 + x86 WoW64
+;   - Vulkan 1.3 / 1.4  : Native ARM64 (mali_panvk_vk14_exp.json) + x64 + x86 WoW64
+;=============================================================================
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/25/2026,1.2.0.0
+CatalogFile = MaliG57Exp.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%ManufacturerName% = MaliG57Exp_Models,NTARM64.10.0...22000
+
+[MaliG57Exp_Models.NTARM64.10.0...22000]
+%MaliG57Exp.DeviceDesc% = MaliG57Exp_Install, ACPI\VEN_SANI&DEV_0004
+%MaliG57Exp.DeviceDesc% = MaliG57Exp_Install, ACPI\SANI0004
+
+[MaliG57Exp_Install]
+FeatureScore = F8
+CopyFiles    = MaliG57Exp_KmdFiles, MaliG57Exp_UmdArm64Files, MaliG57Exp_UmdX64Files, MaliG57Exp_UmdX86Files
+AddReg       = MaliG57Exp_DeviceReg, MaliG57Exp_OpenCLReg
+
+[MaliG57Exp_Install.Services]
+AddService = mali_kmd, 0x00000002, MaliG57Exp_Service
+
+[MaliG57Exp_Service]
+DisplayName    = %MaliG57Exp.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\mali_kmd.sys
+
+[MaliG57Exp_DeviceReg]
+; --- Direct3D 9Ex / 10 / 11 / 12 (4-Slot REG_MULTI_SZ — 100% Native Valhall v9) ---
+; Slot 0 = OpenAdapter (D3D9Ex), Slot 1 = OpenAdapter10 (D3D10),
+; Slot 2 = OpenAdapter10_2 (D3D11), Slot 3 = OpenAdapter12 (D3D12 DDI 0050/0022/0003)
+HKR,, UserModeDriverName,    %REG_MULTI_SZ%, "%13%\mali_d3d9_exp_arm64.dll", "%13%\mali_d3d10_exp_arm64.dll", "%13%\mali_d3d11_exp_arm64.dll", "%13%\mali_d3d12_exp_arm64.dll"
+HKR,, UserModeDriverNameX64, %REG_MULTI_SZ%, "%13%\mali_d3d9_exp_x64.dll",   "%13%\mali_d3d10_exp_x64.dll",   "%13%\mali_d3d11_exp_x64.dll",   "%13%\mali_d3d12_exp_x64.dll"
+HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, "%13%\mali_d3d9_exp_x86.dll",   "%13%\mali_d3d10_exp_x86.dll",   "%13%\mali_d3d11_exp_x86.dll",   "%13%\mali_d3d12_exp_x86.dll"
+
+; --- OpenGL 4.6 ICD (Native ARM64 Mesa Zink WGL static-zlib build) ---
+HKR,, OpenGLDriverName,      %REG_MULTI_SZ%, "%13%\mali_gl_arm64_exp.dll"
+HKR,, OpenGLDriverNameX64,   %REG_MULTI_SZ%, "%13%\gl_x64.dll"
+HKR,, OpenGLDriverNameWow,   %REG_MULTI_SZ%, "%13%\gl_wow.dll"
+HKR,, OpenGLFlags,           %REG_DWORD%,    0x00000003
+HKR,, OpenGLFlagsX64,        %REG_DWORD%,    0x00000003
+HKR,, OpenGLFlagsWow,        %REG_DWORD%,    0x00000003
+HKR,, OpenGLVersion,         %REG_DWORD%,    0x00001000
+HKR,, OpenGLVersionX64,      %REG_DWORD%,    0x00001000
+HKR,, OpenGLVersionWow,      %REG_DWORD%,    0x00001000
+
+; --- Vulkan 1.3 / Opt-in 1.4 ICD (3-Arch JSON manifests) ---
+; ARM64 experimental manifest enables PANVK_V9_EXPERIMENTAL_VK14=1 & PANVK_V9_FP16=1 testing
+HKR,, VulkanDriverName,      %REG_SZ%,       "%13%\mali_panvk_vk14_exp.json"
+HKR,, VulkanDriverNameX64,   %REG_SZ%,       "%13%\vk_x64.json"
+HKR,, VulkanDriverNameWow,   %REG_SZ%,       "%13%\vk_wow.json"
+HKR,, VulkanExplicitLayers,  %REG_DWORD%,    0x00000000
+
+; --- WDDM / D3D12 Capabilities ---
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, "mali_d3d9_exp_arm64", "mali_d3d10_exp_arm64", "mali_d3d11_exp_arm64", "mali_d3d12_exp_arm64"
+HKR,, UserModeDriverGUID,      %REG_SZ%,       "{8F4B9A2E-9093-4D12-B57A-4D414C494735}"
+
+[MaliG57Exp_OpenCLReg]
+; --- OpenCL 3.0 ICD Vendors (Native ARM64 clvk + x64 + x86 WoW64) ---
+HKLM, "SOFTWARE\Khronos\OpenCL\Vendors", "%13%\mali_cl_arm64_exp.dll", %REG_DWORD%, 0x00000000
+HKLM, "SOFTWARE\Khronos\OpenCL\Vendors", "%13%\cl_x64.dll",            %REG_DWORD%, 0x00000000
+HKLM, "SOFTWARE\WOW6432Node\Khronos\OpenCL\Vendors", "%13%\cl_wow.dll", %REG_DWORD%, 0x00000000
+
+[MaliG57Exp_KmdFiles]
+mali_kmd.sys
+
+[MaliG57Exp_UmdArm64Files]
+mali_d3d9_exp_arm64.dll
+mali_d3d10_exp_arm64.dll
+mali_d3d11_exp_arm64.dll
+mali_d3d12_exp_arm64.dll
+mali_gl_arm64_exp.dll
+mali_cl_arm64_exp.dll
+mali_vk_arm64_vk14_exp.dll
+mali_panvk_vk14_exp.json
+
+[MaliG57Exp_UmdX64Files]
+mali_d3d9_exp_x64.dll
+mali_d3d10_exp_x64.dll
+mali_d3d11_exp_x64.dll
+mali_d3d12_exp_x64.dll
+gl_x64.dll
+cl_x64.dll
+vk_x64.dll
+vk_x64.json
+
+[MaliG57Exp_UmdX86Files]
+mali_d3d9_exp_x86.dll
+mali_d3d10_exp_x86.dll
+mali_d3d11_exp_x86.dll
+mali_d3d12_exp_x86.dll
+gl_wow.dll
+cl_wow.dll
+vk_wow.dll
+vk_wow.json
+
+[Strings]
+ProviderName          = "ARM Mali-G57 Experimental Stack"
+ManufacturerName      = "ARM Mali-G57 MC2 (MT6789)"
+MaliG57Exp.DeviceDesc = "ARM Mali-G57 MC2 GPU (Experimental 7-API Stack)"
+MaliG57Exp.ServiceDesc= "ARM Mali-G57 WDDM 2.9 Kernel Mode Driver"
+REG_SZ                = 0x00000000
+REG_MULTI_SZ          = 0x00010000
+REG_DWORD             = 0x00010001

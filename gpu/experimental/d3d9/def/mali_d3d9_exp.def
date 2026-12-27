@@ -1,0 +1,3 @@
+LIBRARY mali_d3d9_exp
+EXPORTS
+    OpenAdapter

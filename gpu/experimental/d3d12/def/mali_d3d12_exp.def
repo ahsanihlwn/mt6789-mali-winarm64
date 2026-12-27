@@ -1,0 +1,3 @@
+LIBRARY mali_d3d12_exp
+EXPORTS
+    OpenAdapter12

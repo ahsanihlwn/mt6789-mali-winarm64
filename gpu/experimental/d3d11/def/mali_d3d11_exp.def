@@ -1,0 +1,4 @@
+; SPDX-License-Identifier: MIT
+; Experimental Modular ARM Mali-G57 MC2 D3D11 / D3D11.1 UMD exports
+EXPORTS
+    OpenAdapter10_2

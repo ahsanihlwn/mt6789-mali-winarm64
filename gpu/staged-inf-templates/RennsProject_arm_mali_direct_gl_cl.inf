@@ -1,0 +1,144 @@
+;=============================================================================
+; RennsProject_arm_mali_direct_gl_cl.inf
+;
+; STAGE A — ROLLBACK-SAFE DIRECT NATIVE ARM64 OPENGL + EGL/GLES 3.2 + OPENCL 3.0
+; Targets: ACPI\SANI0062 (ARM Mali-G57 MC2, Valhall v9, Job Manager)
+;
+; What changes vs production 0.2.146.57 (oem18.inf):
+;   - OpenGLDriverName (ARM64) : x64 Prism Zink -> DIRECT NATIVE ARM64
+;       RennsProject_panfrost_gl_exp_arm64.dll (ZERO Vulkan, ZERO Prism!)
+;   - EGL 1.5 / GLES 3.2 (ARM64): ships libEGL_panfrost_exp_arm64.dll +
+;       libGLESv2_panfrost_exp_arm64.dll in %13% (ZERO ANGLE, ZERO Vulkan!)
+;   - OpenCL 3.0 (ARM64)       : x64 Prism clvk + clspv.exe -> DIRECT NATIVE
+;       ARM64 RennsProject_pancl_exp_arm64.dll (SPIR-V -> NIR -> Valhall v9,
+;       ZERO Vulkan, ZERO Prism!)
+;   - Preserves UNCHANGED: RennsProject_arm_mali.sys (0.2.146.57),
+;       RennsProject_arm_mali_umd*.dll (DWM-safe), and PanVK Vulkan 1.3 ICDs.
+;
+; SAFETY:
+;   - NEVER hot-swap ACPI\SANI0062\0 while DWM is active (risks 0x3B)!
+;   - Always use C:\Temp\deferred_bind.exe ACPI\SANI0062\0 + clean reboot
+;     ONLY when battery SOC >= 15%.
+;   - Preserve oem18.inf (0.2.146.57) in DriverStore for 1-command rollback.
+;=============================================================================
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/27/2026,0.2.146.58
+CatalogFile = RennsProject_arm_mali_direct_gl_cl.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = MaliWddm_Devices, NTarm64
+
+[MaliWddm_Devices.NTarm64]
+%MaliWddmDesc% = MaliWddm_Install, ACPI\SANI0062
+
+[MaliWddm_Install.NT]
+CopyFiles   = MaliWddm_Driver, MaliWddm_UMD, MaliWddm_Vulkan, MaliWddm_OpenGL_Direct, MaliWddm_OpenCL_Direct
+AddReg      = MaliWddm_AddReg
+
+[MaliWddm_AddReg]
+; --- Preserved DWM-safe WDDM UMD (0.2.146.57 baseline) ---
+HKR,,InstalledDisplayDrivers,0x00010000,"RennsProject_arm_mali_umd","RennsProject_arm_mali_umd","RennsProject_arm_mali_umd"
+HKR,,UserModeDriverName,0x00010000,"%13%\RennsProject_arm_mali_umd.dll","%13%\RennsProject_arm_mali_umd.dll","%13%\RennsProject_arm_mali_umd.dll"
+HKR,,UserModeDriverNameX64,0x00010000,"%13%\RennsProject_arm_mali_umd_x64.dll","%13%\RennsProject_arm_mali_umd_x64.dll","%13%\RennsProject_arm_mali_umd_x64.dll"
+HKR,,UserModeDriverNameWow,0x00010000,"%13%\RennsProject_arm_mali_umd_wow.dll","%13%\RennsProject_arm_mali_umd_wow.dll","%13%\RennsProject_arm_mali_umd_wow.dll"
+
+; --- DIRECT NATIVE ARM64 OpenGL (Panfrost -> Valhall v9, ZERO Vulkan / ZERO Zink) ---
+HKR,,OpenGLDriverName,0x00010000,"%13%\RennsProject_panfrost_gl_exp_arm64.dll"
+HKR,,OpenGLVersion,0x00010001,1
+HKR,,OpenGLFlags,0x00010001,3
+HKR,,OpenGLDriverNameWow,0x00010000,"%13%\RennsProject_arm_mali_gl_wow.dll"
+HKR,,OpenGLVersionWow,0x00010001,1
+HKR,,OpenGLFlagsWow,0x00010001,3
+
+; --- Preserved Native Vulkan 1.3 (PanVK v9) ---
+HKR,,VulkanDriverName,0x00000000,"%13%\RennsProject_panvk_icd.json"
+HKR,,VulkanDriverNameWow,0x00000000,"%13%\RennsProject_panvk_icd_wow.json"
+HKLM,"SOFTWARE\Khronos\Vulkan\Drivers","%13%\RennsProject_panvk_icd.json",0x00010001,0
+HKLM,"SOFTWARE\Khronos\Vulkan\Drivers","%13%\RennsProject_panvk_icd_x64.json",0x00010001,0
+HKLM,"SOFTWARE\WOW6432Node\Khronos\Vulkan\Drivers","%13%\RennsProject_panvk_icd_wow.json",0x00010001,0
+
+; --- DIRECT NATIVE ARM64 OpenCL 3.0 (PanCL SPIR-V -> NIR -> Valhall v9, ZERO Vulkan) ---
+HKLM,"SOFTWARE\Khronos\OpenCL\Vendors","%13%\RennsProject_pancl_exp_arm64.dll",0x00010001,0
+HKLM,"SOFTWARE\WOW6432Node\Khronos\OpenCL\Vendors","%13%\RennsProject_arm_mali_cl_wow.dll",0x00010001,0
+
+HKR,,HardwareInformation.AdapterString,0,"ARM Mali-G57 MC2"
+HKR,,HardwareInformation.ChipType,0,"Mali-G57 MC2"
+HKR,,HardwareInformation.BiosString,0,"MT6789"
+HKR,,HardwareInformation.DacType,0,"Integrated RAMDAC"
+HKR,,VgaCompatible,0x00010001,0
+
+[MaliWddm_Install.NT.Services]
+AddService = RennsProjectArmMali, 0x00000002, MaliWddm_Service
+
+[MaliWddm_Service]
+DisplayName    = %MaliWddmDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\RennsProject_arm_mali.sys
+
+[DestinationDirs]
+MaliWddm_Driver        = 13
+MaliWddm_UMD           = 13
+MaliWddm_Vulkan        = 13
+MaliWddm_OpenGL_Direct = 13
+MaliWddm_OpenCL_Direct = 13
+
+[MaliWddm_Driver]
+RennsProject_arm_mali.sys
+
+[MaliWddm_UMD]
+RennsProject_arm_mali_umd.dll
+RennsProject_arm_mali_umd_x64.dll
+RennsProject_arm_mali_umd_wow.dll
+
+[MaliWddm_Vulkan]
+RennsProject_arm_mali_vk.dll
+RennsProject_panvk_icd.json
+RennsProject_arm_mali_vk_x64.dll
+RennsProject_panvk_icd_x64.json
+RennsProject_arm_mali_vk_wow.dll
+RennsProject_panvk_icd_wow.json
+
+[MaliWddm_OpenGL_Direct]
+RennsProject_panfrost_gl_exp_arm64.dll
+libEGL_panfrost_exp_arm64.dll
+libGLESv2_panfrost_exp_arm64.dll
+RennsProject_arm_mali_gl_wow.dll
+
+[MaliWddm_OpenCL_Direct]
+RennsProject_pancl_exp_arm64.dll
+RennsProject_arm_mali_cl_wow.dll
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+RennsProject_arm_mali.sys              = 1
+RennsProject_arm_mali_umd.dll          = 1
+RennsProject_arm_mali_umd_x64.dll      = 1
+RennsProject_arm_mali_umd_wow.dll      = 1
+RennsProject_arm_mali_vk.dll           = 1
+RennsProject_panvk_icd.json            = 1
+RennsProject_arm_mali_vk_x64.dll       = 1
+RennsProject_panvk_icd_x64.json        = 1
+RennsProject_arm_mali_vk_wow.dll       = 1
+RennsProject_panvk_icd_wow.json        = 1
+RennsProject_panfrost_gl_exp_arm64.dll = 1
+libEGL_panfrost_exp_arm64.dll          = 1
+libGLESv2_panfrost_exp_arm64.dll       = 1
+RennsProject_arm_mali_gl_wow.dll       = 1
+RennsProject_pancl_exp_arm64.dll       = 1
+RennsProject_arm_mali_cl_wow.dll       = 1
+
+[Strings]
+ProviderName     = "RennsProject"
+ManufacturerName = "RennsProject"
+MaliWddmDesc     = "ARM Mali-G57 MC2 (Direct Native GL/GLES/CL)"
+DiskName         = "Mali WDDM Direct Native Stage A Disk"
