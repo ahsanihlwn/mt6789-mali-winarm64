@@ -14,11 +14,11 @@
 
 #include "pancl_opencl_c.h"
 
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -773,10 +773,16 @@ split_options(const char *opts)
    std::vector<std::string> out;
    if (!opts || !opts[0])
       return out;
-   std::istringstream iss(opts);
-   std::string tok;
-   while (iss >> tok)
-      out.push_back(tok);
+   const char *p = opts;
+   while (*p) {
+      while (*p && std::isspace(static_cast<unsigned char>(*p)))
+         ++p;
+      const char *start = p;
+      while (*p && !std::isspace(static_cast<unsigned char>(*p)))
+         ++p;
+      if (p > start)
+         out.emplace_back(start, static_cast<size_t>(p - start));
+   }
    return out;
 }
 
