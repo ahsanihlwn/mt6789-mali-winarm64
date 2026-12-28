@@ -1645,6 +1645,10 @@ pan_exp_create_tes_state(struct pipe_context *pipe,
 static void
 pan_exp_bind_gs_state(struct pipe_context *pipe, void *hwcso)
 {
+   /* Defensive guard: util_blitter uses INVALID_PTR ((void *)(intptr_t)-1) if
+    * a caller forgets util_blitter_save_geometry_shader(). Never store it. */
+   if (hwcso == (void *)(intptr_t)-1)
+      hwcso = NULL;
    struct pan_exp_gl46_ctx *ext = pan_exp_gl46_get_ctx(pipe);
    if (ext)
       ext->bound_gs = (struct pan_exp_poly_shader_cso *)hwcso;
@@ -1653,6 +1657,8 @@ pan_exp_bind_gs_state(struct pipe_context *pipe, void *hwcso)
 static void
 pan_exp_bind_tcs_state(struct pipe_context *pipe, void *hwcso)
 {
+   if (hwcso == (void *)(intptr_t)-1)
+      hwcso = NULL;
    struct pan_exp_gl46_ctx *ext = pan_exp_gl46_get_ctx(pipe);
    if (ext)
       ext->bound_tcs = (struct pan_exp_poly_shader_cso *)hwcso;
@@ -1661,6 +1667,8 @@ pan_exp_bind_tcs_state(struct pipe_context *pipe, void *hwcso)
 static void
 pan_exp_bind_tes_state(struct pipe_context *pipe, void *hwcso)
 {
+   if (hwcso == (void *)(intptr_t)-1)
+      hwcso = NULL;
    struct pan_exp_gl46_ctx *ext = pan_exp_gl46_get_ctx(pipe);
    if (ext)
       ext->bound_tes = (struct pan_exp_poly_shader_cso *)hwcso;

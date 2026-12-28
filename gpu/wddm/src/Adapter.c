@@ -1008,7 +1008,6 @@ MtkWddmAdapterCreateDevice(_In_opt_ PVOID deviceContext, INOUT_PDXGKARG_CREATEDE
         return STATUS_INSUFFICIENT_RESOURCES;
     if (process)
         InterlockedIncrement(&process->References);
-    device->Magic = MALI_WDDM_DEVICE_MAGIC;
     device->Adapter = adapter;
     device->Process = process;
     device->DesktopCompositor = process && process->DesktopCompositor;
@@ -1027,7 +1026,6 @@ MtkWddmAdapterDestroyDevice(IN_CONST_HANDLE hDevice)
 
     if (!device)
         return STATUS_INVALID_HANDLE;
-    device->Magic = 0;
     MaliWddmReleaseProcess(device->Process);
     ExFreePoolWithTag(device, 'vDwM');
     return STATUS_SUCCESS;

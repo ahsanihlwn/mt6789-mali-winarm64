@@ -626,11 +626,7 @@ VOID MaliWddmTracePrimaryGpuMapping(
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update);
 #endif
 
-#define MALI_WDDM_DEVICE_MAGIC  0x444C574Du /* 'DWLM' */
-#define MALI_WDDM_CONTEXT_MAGIC 0x434C574Du /* 'CWLM' */
-
 typedef struct _MTK_WDDM_LOGICAL_DEVICE {
-    UINT32 Magic;
     MTK_WDDM_DEVICE_EXTENSION *Adapter;
     MTK_WDDM_PROCESS *Process;
     BOOLEAN DesktopCompositor;

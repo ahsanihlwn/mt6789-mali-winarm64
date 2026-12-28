@@ -120,3 +120,45 @@ All `WGF11*.exe` suites automatically negotiated **Feature Level `10_1`** (becau
 1. **Default `PANFROST_EXP_GL46` vs D3D10 TGSI GS:** Linking `PANFROST_EXP_GL46=1` into `RennsProject_arm_mali_umd.dll` installs `pan_exp_create_gs_state` (for OpenGL 4.6 NIR), which feeds D3D10 TGSI GS into `tgsi_to_nir()` and hits `unhandled TGSI property 0/1` (`Blocked=1` at 2.0s unless `PANFROST_EXP_GL46=0`). Fix: skip `pipe->create_gs_state` for TGSI in `d3d10umd/Shader.cpp` (or build `d3d10umd` without `pan_exp_poly` GS hook while keeping GL 4.6 ICD separate).
 2. **Hardware Stream Output (`WGF11InputAssembler` / `WGF11VertexShader`):** `pan_shader.c:676` checks `if (so->nir->xfb_info)`, which `tgsi_to_nir()` leaves `NULL` for TGSI shaders even when `cso->stream_output.num_outputs > 0`. Populating `nir->xfb_info` from `cso->stream_output` in `pan_shader.c` will activate real Valhall v9 hardware `so->xfb`.
 3. **True Contextless Present (`featurecheck`):** Embed `ProcessRootPa` + `DesktopCompositor` in `MALI_WDDM_PRESENT_PACKET` so `MaliWddmSubmitCommandVirtual` handles `args->hContext == NULL` cleanly before re-enabling `SupportContextlessPresent = TRUE`.
+
+---
+
+## 6. Driver `29.0.146.62` (`oem26.inf`) — Root-Cause Fix for Blank Screen / Stuck Boot / Desktop Rotation & Zero-Workaround HLK 24H2 Silicon Verification (2026-12-28)
+
+### 100% Proven Forensic Root Cause (`29.0.146.60` & `29.0.146.61` Regression)
+- **Symptom:** After installing `29.0.146.60` / `29.0.146.61`, the tablet appeared blank / stuck on Windows loading and desktop rotation could not be changed cleanly.
+- **Live Forensic Evidence (`com8_audit2.log`, `exact61.map`, `llvm-objdump`):**
+  - **105 / 105** Application crashes were `LogonUI.exe` hitting `0xC0000005` inside `RennsProject_arm_mali_umd.dll` at `execute_single_poly_draw + 0xac8` (`ldr w3, [x20, #0x228]` with `x20 = 0xFFFFFFFFFFFFFFFF`, fault address `0x227`) — 60x on `.60` (`0x17fe80`), 45x on `.61` (`0x17fda0`). Zero BSODs, zero GPU faults (`Faulted=0`).
+  - **Exact 5-Step Bug Chain:**
+    1. `29.0.146.60` / `29.0.146.61` linked `RennsProject_arm_mali_umd.dll` against `libpanfrost.lib` compiled with `-DPANFROST_EXP_GL46=1`.
+    2. `pan_exp_poly_init_screen_caps()` (`pan_exp_poly.c:1497`) set `shader_caps[GEOMETRY / TESS_CTRL / TESS_EVAL].max_instructions = 16384`.
+    3. `util_blitter_create()` (`u_blitter.c:197-208`) saw `max_instructions > 0`, enabled `has_geometry_shader` / `has_tessellation`, and initialized `saved_gs = saved_tcs = saved_tes = INVALID_PTR ((void *)(intptr_t)-1 = 0xFFFFFFFFFFFFFFFF)`.
+    4. `pan_blitter.c:panfrost_blitter_save()` never called `util_blitter_save_geometry_shader()` / `tessctrl` / `tesseval`.
+    5. After every `pipe->clear()`, `pipe->blit()`, or rotated `panfrost_blitter_blit_rotated()` (`DxgiFns.cpp:784`), `util_blitter_restore_vertex_states()` passed `0xFFFFFFFFFFFFFFFF` to `pan_exp_bind_{gs,tcs,tes}_state()`. On the next draw call, `pan_exp_poly_draw_vbo()` saw `ext->bound_gs != NULL` and dereferenced `0xFFFFFFFFFFFFFFFF + 0x228`, crashing `LogonUI.exe`, XAML/Settings, and rotated DXGI blits immediately.
+
+### Three-Layer Fix Shipped in `29.0.146.62` (`oem26.inf`)
+1. **Root Fix in Panfrost (also protects OpenGL 4.6 ICD):**
+   - `pan_blitter.c`: `panfrost_blitter_save()` now saves `bound_gs`, `bound_tcs`, and `bound_tes` via `util_blitter_save_{geometry,tessctrl,tesseval}_shader()` under `#ifdef PANFROST_EXP_GL46` (compile-verified with `-DPANFROST_EXP_GL46=1`).
+   - `pan_exp_poly.c`: Defensive `if (hwcso == (void *)(intptr_t)-1) hwcso = NULL;` guard in `pan_exp_bind_{gs,tcs,tes}_state()`.
+2. **Clean Non-GL46 OS D3D10/11/9 UMD Isolation (`build_d3d10umd_arm64.ps1`):**
+   - Recompiled `pan_screen.c`, `pan_context.c`, `pan_shader.c`, `pan_disk_cache.c`, and `pan_blitter.c` **without `-DPANFROST_EXP_GL46=1`** into `libpanfrost_d3d.lib`, stripping `pan_exp_gl46`, `pan_exp_poly`, and `libpoly` from `RennsProject_arm_mali_umd.dll` (`14,617,600 B`, matching `0.2.146.58`'s clean footprint) with an automated post-link safety gate (`0` GL46/libpoly symbols, `panfrost_blitter_blit_rotated` present).
+3. **Minimal Clean KMD (`29.0.146.62`):**
+   - Reverted unused `Magic` context/device handle-peeking in `mtk_wddm.h`, `Adapter.c`, and `Scheduler.c` while keeping `SupportContextlessPresent = FALSE`, `MTK_ALLOC_FLAG_CACHED`, `MFG_TOP` 26 MHz timestamp, and `InterlockedExchange` TLB/preempt hardening.
+
+### Silicon Verification Results on Physical P13001L Tablet (`29.0.146.62`, `oem26.inf`, `ENV_PANFROST_EXP_GL46=''`)
+- **Boot & Desktop:** Clean autonomous boot into Windows 11 ARM64 Session 1 Desktop (`dwm.exe`, `explorer.exe`, `SearchHost.exe`, `StartMenuExperienceHost.exe` all active), **`APPCRASH_SINCE_BOOT = 0`** (down from 105/105 crashes!), `Err=0`, `FeatureScore=D1`, `DriverVer=29.0.146.62`, rollback watchdog `P13Rollback14662` disarmed.
+- **Live Desktop Rotation Verified (`rot_native.exe` in Session 1):**
+  - Enumerated **`100`** rotated display modes (`ori=0, 1, 2, 3`, `1200x1920`, `1920x1200`, `1728x1080`, `1680x1050`, etc.).
+  - Live switch `1200x1920@60Hz` (Portrait `ori=2`, `QDC rot=3`) -> **`1920x1200@60Hz` (Landscape `ori=3` / `DMDO_270`, `QDC rot=4`)**: **`CDS_TEST=0`, `CDS_APPLY=0`, `Commit=3/0(st=0x0)`, `CRASHES_AFTER_NATIVE_ROT=0`!**
+- **Official HLK 24H2 Suites (ZERO `PANFROST_EXP_GL46` Env Workaround!):**
+  - `VerifyRunFromStoreAndMatchingVersions`: **`2 / 2` (100.0% PASS, 0 Failed)**
+  - `WGF11Blend`: **`244 / 244` (100.0% PASS, 0 Failed, 0 Blocked, 41 Skipped)**
+  - `WGF11Clipping`: **`256 / 256` (100.0% PASS, 0 Failed)**
+  - `WGF11Filter`: **`1,327 / 1,327` (100.0% PASS, 0 Failed, 185 Skipped)**
+  - `WGF11ResourceFormats`: **`6,291 / 6,291` (100.0% PASS, 0 Failed, 752 Skipped)**
+  - `WGF11Async`: **`1,007 / 1,733`** (`+300 PASS` vs `0.2.146.58`, hardware GPU timestamps active)
+- **Hardware Telemetry (`mali_full_diag.exe` post-HLK):**
+  - **`JOB_DIAG: Q=67,814 Done=67,800 Faulted=0 Rej=0 Resets=0 Restarts=0`**
+  - **`DISP_DIAG: Commit=3/0(st=0x0) Present=2,392/0(flags=0xC st=0x0)`**, **`DSI Fault=0`** (`VSync=56,458`)
+  - **`DVFS_DIAG: Armed=1 Faulted=0 Ups=21 Downs=11`**, **`RENDER_DIAG: DwmCreate=1 DwmGfxDone=3,955`**
+  - **Raw Logs Saved:** `E:\HLK24H2\tablet_logs_29_0_146_62\`

@@ -20,7 +20,6 @@ TRACELOGGING_DECLARE_PROVIDER(MaliWddmProvider);
 /* Context                                                            */
 /* ------------------------------------------------------------------ */
 typedef struct _MTK_WDDM_CONTEXT {
-    UINT32 Magic;
     const MTK_WDDM_DEVICE_EXTENSION *Adapter;
     UINT32 NodeOrdinal;
     volatile LONG64 RootPageTable;
@@ -54,7 +53,6 @@ NTSTATUS APIENTRY MtkWddmDxgkCreateContext(
     if (!context)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    context->Magic = MALI_WDDM_CONTEXT_MAGIC;
     context->Adapter = adapter;
     context->NodeOrdinal = pCreateContext->NodeOrdinal;
     context->RootPageTable = -1;
@@ -93,7 +91,6 @@ NTSTATUS APIENTRY MtkWddmDxgkDestroyContext(IN_CONST_HANDLE hContext)
     MTK_WDDM_CONTEXT *pContext = (MTK_WDDM_CONTEXT*)hContext;
     if (!pContext) return STATUS_INVALID_HANDLE;
 
-    pContext->Magic = 0;
     ExFreePoolWithTag(pContext, 'MtkC');
     return STATUS_SUCCESS;
 }
@@ -101,34 +98,23 @@ NTSTATUS APIENTRY MtkWddmDxgkDestroyContext(IN_CONST_HANDLE hContext)
 NTSTATUS APIENTRY MaliWddmPresent(IN_CONST_HANDLE hContext, INOUT_PDXGKARG_PRESENT args)
 {
 #ifdef MALI_WDDM_DIRECT_DISPLAY_CONTROL
-    if (!hContext)
+    const MTK_WDDM_CONTEXT *context = hContext;
+    if (!context)
         return STATUS_INVALID_HANDLE;
-    /* WDDM 2.4+ SupportContextlessPresent: Dxgkrnl may pass either an
-     * MTK_WDDM_CONTEXT (contextful) or MTK_WDDM_LOGICAL_DEVICE (contextless). */
-    const UINT32 magic = *(const UINT32 *)hContext;
-    const MTK_WDDM_LOGICAL_DEVICE *device = NULL;
-    if (magic == MALI_WDDM_CONTEXT_MAGIC) {
-        const MTK_WDDM_CONTEXT *context = (const MTK_WDDM_CONTEXT *)hContext;
-        device = context->Device;
 #ifdef MALI_WDDM_STARTUP_TRACE_ETW_ONLY
-        if (args && args->Flags.Blt && args->Flags.Rotate && KeGetCurrentIrql() == PASSIVE_LEVEL &&
-            TraceLoggingProviderEnabled(MaliWddmProvider, 4, 0)) {
-            TraceLoggingWrite(MaliWddmProvider, "PresentRotateContext",
-                TraceLoggingLevel(4),
-                TraceLoggingUInt64(MaliWddmPresentTraceProcessId(context->Device->Process), "ProcessId"),
-                TraceLoggingUInt32(context->CreateFlags, "CreateFlags"),
-                TraceLoggingUInt32(context->NodeOrdinal, "Node"),
-                TraceLoggingBoolean(context->DesktopCompositor, "DesktopCompositor"),
-                TraceLoggingBoolean(InterlockedCompareExchange64(
-                    (volatile LONG64 *)&context->RootPageTable, -1, -1) != -1, "HasGpuRoot"));
-        }
-#endif
-    } else if (magic == MALI_WDDM_DEVICE_MAGIC) {
-        device = (const MTK_WDDM_LOGICAL_DEVICE *)hContext;
-    } else {
-        return STATUS_INVALID_HANDLE;
+    if (args && args->Flags.Blt && args->Flags.Rotate && KeGetCurrentIrql() == PASSIVE_LEVEL &&
+        TraceLoggingProviderEnabled(MaliWddmProvider, 4, 0)) {
+        TraceLoggingWrite(MaliWddmProvider, "PresentRotateContext",
+            TraceLoggingLevel(4),
+            TraceLoggingUInt64(MaliWddmPresentTraceProcessId(context->Device->Process), "ProcessId"),
+            TraceLoggingUInt32(context->CreateFlags, "CreateFlags"),
+            TraceLoggingUInt32(context->NodeOrdinal, "Node"),
+            TraceLoggingBoolean(context->DesktopCompositor, "DesktopCompositor"),
+            TraceLoggingBoolean(InterlockedCompareExchange64(
+                (volatile LONG64 *)&context->RootPageTable, -1, -1) != -1, "HasGpuRoot"));
     }
-    return MaliWddmValidateDirectPresent(device, args);
+#endif
+    return MaliWddmValidateDirectPresent(context->Device, args);
 #else
     UNREFERENCED_PARAMETER(hContext);
     UNREFERENCED_PARAMETER(args);

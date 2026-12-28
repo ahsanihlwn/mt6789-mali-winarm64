@@ -728,12 +728,10 @@ CreateGeometryShader(D3D10DDI_HDEVICE hDevice,                                //
    pShader->output_resolved = true;
 
    memset(&pShader->state, 0, sizeof pShader->state);
-   if (pipe->create_gs_state) {
-      pShader->state.tokens = Shader_tgsi_translate(pShaderCode, pShader->output_mapping);
-      pShader->handle = pipe->create_gs_state(pipe, &pShader->state);
-   } else {
-      pShader->handle = NULL;
-   }
+   /* Valhall v9 D3D10/11 UMD emits TGSI; do NOT hand TGSI Geometry Shaders to
+    * experimental OpenGL 4.6 libpoly pan_exp_create_gs_state (which expects
+    * GLSL NIR and crashes LogonUI.exe / WGF11 inside execute_single_poly_draw). */
+   pShader->handle = NULL;
 }
 
 
@@ -765,13 +763,12 @@ GsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
        * active Vertex Shader CSO in ResolveState so Valhall v9 hardware XFB
        * executes natively (even when experimental GL4.6 bind_gs_state exists). */
       pDevice->bound_empty_gs = pShader;
-      if (pipe->bind_gs_state)
-         pipe->bind_gs_state(pipe, NULL);
    } else {
       pDevice->bound_empty_gs = NULL;
-      if (pipe->bind_gs_state)
-         pipe->bind_gs_state(pipe, state);
    }
+   /* Never bind a non-NULL TGSI GS into pan_exp_poly_draw_vbo. */
+   if (pipe->bind_gs_state)
+      pipe->bind_gs_state(pipe, NULL);
 }
 
 
@@ -962,8 +959,8 @@ CreateGeometryShaderWithStreamOutput(
       }
    }
 
-   pShader->handle = (pipe->create_gs_state && pShader->state.tokens)
-      ? pipe->create_gs_state(pipe, &pShader->state) : NULL;
+   /* Never pass TGSI Geometry Shaders into experimental GL 4.6 pan_exp_create_gs_state. */
+   pShader->handle = NULL;
 }
 
 
@@ -1044,8 +1041,8 @@ CreateGeometryShaderWithStreamOutput11(
       }
    }
 
-   pShader->handle = (pipe->create_gs_state && pShader->state.tokens)
-      ? pipe->create_gs_state(pipe, &pShader->state) : NULL;
+   /* Never pass TGSI Geometry Shaders into experimental GL 4.6 pan_exp_create_gs_state. */
+   pShader->handle = NULL;
 }
 
 
