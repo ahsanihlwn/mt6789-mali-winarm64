@@ -177,7 +177,9 @@ typedef struct _MTK_WDDM_CREATE_ALLOCATION_PRIVATE_DATA2 {
 } MTK_WDDM_CREATE_ALLOCATION_PRIVATE_DATA2;
 
 #define MTK_ALLOC_FLAG_NONE          0x00000000
-#define MTK_ALLOC_FLAG_CACHED        0x00000001
+#ifndef MTK_ALLOC_FLAG_CACHED
+#define MTK_ALLOC_FLAG_CACHED        0x00000001u
+#endif
 #define MTK_ALLOC_FLAG_UNCACHED      0x00000002
 #define MTK_ALLOC_FLAG_PROTECTED     0x00000004
 #define MTK_ALLOC_FLAG_SPARSE        0x00000010
@@ -394,7 +396,7 @@ typedef struct _MALI_WDDM_ENGINE_STATE {
     volatile LONG64 CompositorCreations;
     volatile LONG64 CompositorGraphicsCompleted;
     UINT64 LoadedRoot;
-    BOOLEAN PageTableDirty;
+    volatile LONG PageTableDirty;
 #ifdef MALI_WDDM_PAGING_COPY
     UINT64 PagingSourceRoot;
 #endif
@@ -624,7 +626,11 @@ VOID MaliWddmTracePrimaryGpuMapping(
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update);
 #endif
 
+#define MALI_WDDM_DEVICE_MAGIC  0x444C574Du /* 'DWLM' */
+#define MALI_WDDM_CONTEXT_MAGIC 0x434C574Du /* 'CWLM' */
+
 typedef struct _MTK_WDDM_LOGICAL_DEVICE {
+    UINT32 Magic;
     MTK_WDDM_DEVICE_EXTENSION *Adapter;
     MTK_WDDM_PROCESS *Process;
     BOOLEAN DesktopCompositor;

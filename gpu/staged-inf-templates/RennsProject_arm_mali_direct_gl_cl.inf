@@ -1,7 +1,7 @@
 ;=============================================================================
 ; RennsProject_arm_mali_direct_gl_cl.inf
 ;
-; STAGE A — ROLLBACK-SAFE DIRECT NATIVE ARM64 OPENGL + EGL/GLES 3.2 + OPENCL 3.0
+; STAGE A ??? ROLLBACK-SAFE DIRECT NATIVE ARM64 OPENGL + EGL/GLES 3.2 + OPENCL 3.0
 ; Targets: ACPI\SANI0062 (ARM Mali-G57 MC2, Valhall v9, Job Manager)
 ;
 ; What changes vs production 0.2.146.57 (oem18.inf):
@@ -27,7 +27,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Display
 ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
-DriverVer   = 12/27/2026,0.2.146.58
+DriverVer   = 12/27/2026,29.0.146.60
 CatalogFile = RennsProject_arm_mali_direct_gl_cl.cat
 PnpLockdown = 1
 
@@ -38,6 +38,7 @@ PnpLockdown = 1
 %MaliWddmDesc% = MaliWddm_Install, ACPI\SANI0062
 
 [MaliWddm_Install.NT]
+FeatureScore = D1
 CopyFiles   = MaliWddm_Driver, MaliWddm_UMD, MaliWddm_Vulkan, MaliWddm_OpenGL_Direct, MaliWddm_OpenCL_Direct
 AddReg      = MaliWddm_AddReg
 

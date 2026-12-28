@@ -11,7 +11,7 @@
 #include "Debug.h"
 
 #include "../../drivers/panfrost/pan_public.h"
-#include "../../../../../../windrv/wddm/include/mali_wddm_allocation.h"
+#include "mali_wddm_allocation.h"
 
 #include <d3d9types.h>
 #include <d3d9caps.h>

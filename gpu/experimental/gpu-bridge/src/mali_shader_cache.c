@@ -7,6 +7,7 @@
 #endif
 #include <windows.h>
 #include "mali_shader_cache.h"
+#include "mali_mesa_dxil_bridge.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -221,6 +222,9 @@ bool MaliShaderCacheInit(MaliShaderCache *cache, const char *custom_disk_path)
 
     if (cache->disk_enabled)
         LoadFromDisk(cache);
+
+    /* Opportunistically attach mali_dxbc_valhall_compiler.dll if deployed alongside UMD. */
+    (void)MaliMesaDxilBridgeInit();
     return true;
 }
 

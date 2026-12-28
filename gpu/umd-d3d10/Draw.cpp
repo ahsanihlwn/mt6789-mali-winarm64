@@ -81,28 +81,53 @@ update_velems(Device *pDevice)
 static void
 ResolveState(Device *pDevice)
 {
+   struct pipe_context *pipe = pDevice->pipe;
    if (pDevice->bound_empty_gs && pDevice->bound_vs &&
        pDevice->bound_vs->state.tokens) {
       Shader *gs = pDevice->bound_empty_gs;
       Shader *vs = pDevice->bound_vs;
-      bool remapped = false;
-      struct pipe_context *pipe = pDevice->pipe;
-      if (!gs->output_resolved) {
-         for (unsigned i = 0; i < gs->state.stream_output.num_outputs; ++i) {
-            unsigned mapping =
-               ShaderFindOutputMapping(vs, gs->state.stream_output.output[i].register_index);
-            if (mapping != gs->state.stream_output.output[i].register_index) {
-               gs->state.stream_output.output[i].register_index = mapping;
-               remapped = true;
+      /* Passthrough Stream-Output GS (no GS shader tokens): attach stream_output
+       * directly onto a cached Vertex Shader CSO variant so Valhall v9 hardware
+       * XFB runs natively without invoking a full GS emulation stage. */
+      if (pipe->bind_gs_state)
+         pipe->bind_gs_state(pipe, NULL);
+      if (!pDevice->so_vs_handle || pDevice->so_vs_key != vs ||
+          pDevice->so_gs_key != gs) {
+         if (pDevice->so_vs_handle) {
+            if (pDevice->bound_vs_pipe_valid &&
+                pDevice->bound_vs_pipe_handle == pDevice->so_vs_handle) {
+               void *fallback = vs->handle ? vs->handle : pDevice->empty_vs;
+               pipe->bind_vs_state(pipe, fallback);
+               pDevice->bound_vs_pipe_handle = fallback;
             }
+            pipe->delete_vs_state(pipe, pDevice->so_vs_handle);
+            pDevice->so_vs_handle = NULL;
          }
-         if (remapped) {
-            pipe->delete_gs_state(pipe, gs->handle);
-            gs->handle = pipe->create_gs_state(pipe, &gs->state);
+         struct pipe_shader_state vs_so = vs->state;
+         vs_so.stream_output = gs->state.stream_output;
+         for (unsigned i = 0; i < vs_so.stream_output.num_outputs; ++i) {
+            vs_so.stream_output.output[i].register_index =
+               ShaderFindOutputMapping(vs, vs_so.stream_output.output[i].register_index);
          }
-         gs->output_resolved = true;
+         pDevice->so_vs_handle = pipe->create_vs_state(pipe, &vs_so);
+         pDevice->so_vs_key = vs;
+         pDevice->so_gs_key = gs;
       }
-      pipe->bind_gs_state(pipe, gs->handle);
+      if (pDevice->so_vs_handle &&
+          (!pDevice->bound_vs_pipe_valid ||
+           pDevice->bound_vs_pipe_handle != pDevice->so_vs_handle)) {
+         pipe->bind_vs_state(pipe, pDevice->so_vs_handle);
+         pDevice->bound_vs_pipe_handle = pDevice->so_vs_handle;
+         pDevice->bound_vs_pipe_valid = true;
+      }
+   } else if (pDevice->so_vs_handle &&
+              pDevice->bound_vs_pipe_valid &&
+              pDevice->bound_vs_pipe_handle == pDevice->so_vs_handle) {
+      void *normal_vs = (pDevice->bound_vs && pDevice->bound_vs->handle)
+                           ? pDevice->bound_vs->handle : pDevice->empty_vs;
+      pipe->bind_vs_state(pipe, normal_vs);
+      pDevice->bound_vs_pipe_handle = normal_vs;
+      pDevice->bound_vs_pipe_valid = true;
    }
    update_velems(pDevice);
 

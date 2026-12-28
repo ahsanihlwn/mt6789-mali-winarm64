@@ -38,6 +38,8 @@ typedef struct MaliValhallCompiledShader {
     uint32_t              insn_count;
     uint32_t              lowered_d3d_ops;
     uint64_t              insns[MALI_VALHALL_MAX_COMPILED_INSNS];
+    bool                  use_64_regs;
+    bool                  compiled_by_external;
     bool                  used_fallback_stub;
     bool                  validated;
 } MaliValhallCompiledShader;

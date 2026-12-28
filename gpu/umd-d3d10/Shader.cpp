@@ -309,6 +309,26 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
    struct pipe_context *pipe = pDevice->pipe;
    Shader *pShader = CastShader(hShader);
 
+   if (pDevice->bound_empty_gs == pShader) {
+      pDevice->bound_empty_gs = NULL;
+   }
+   if (pDevice->bound_vs == pShader) {
+      pDevice->bound_vs = NULL;
+   }
+   if (pDevice->so_vs_handle &&
+       (pDevice->so_vs_key == pShader || pDevice->so_gs_key == pShader)) {
+      if (pDevice->bound_vs_pipe_valid &&
+          pDevice->bound_vs_pipe_handle == pDevice->so_vs_handle) {
+         pipe->bind_vs_state(pipe, pDevice->empty_vs);
+         pDevice->bound_vs_pipe_handle = pDevice->empty_vs;
+         pDevice->bound_vs_pipe_valid = true;
+      }
+      pipe->delete_vs_state(pipe, pDevice->so_vs_handle);
+      pDevice->so_vs_handle = NULL;
+      pDevice->so_vs_key = NULL;
+      pDevice->so_gs_key = NULL;
+   }
+
    if (pShader->handle) {
       switch (pShader->type) {
       case MESA_SHADER_FRAGMENT:
@@ -739,16 +759,18 @@ GsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
    void *state = CastPipeShader(hShader);
    Shader *pShader = CastShader(hShader);
 
-   if (!pipe->bind_gs_state) {
-      pDevice->bound_empty_gs = NULL;
-      return;
-   }
-
-   if (pShader && !pShader->state.tokens) {
+   if (pShader && !pShader->state.tokens &&
+       pShader->state.stream_output.num_outputs > 0) {
+      /* Passthrough Stream-Output GS: attach stream_output directly onto the
+       * active Vertex Shader CSO in ResolveState so Valhall v9 hardware XFB
+       * executes natively (even when experimental GL4.6 bind_gs_state exists). */
       pDevice->bound_empty_gs = pShader;
+      if (pipe->bind_gs_state)
+         pipe->bind_gs_state(pipe, NULL);
    } else {
       pDevice->bound_empty_gs = NULL;
-      pipe->bind_gs_state(pipe, state);
+      if (pipe->bind_gs_state)
+         pipe->bind_gs_state(pipe, state);
    }
 }
 
@@ -940,7 +962,7 @@ CreateGeometryShaderWithStreamOutput(
       }
    }
 
-   pShader->handle = pipe->create_gs_state
+   pShader->handle = (pipe->create_gs_state && pShader->state.tokens)
       ? pipe->create_gs_state(pipe, &pShader->state) : NULL;
 }
 
@@ -1022,7 +1044,7 @@ CreateGeometryShaderWithStreamOutput11(
       }
    }
 
-   pShader->handle = pipe->create_gs_state
+   pShader->handle = (pipe->create_gs_state && pShader->state.tokens)
       ? pipe->create_gs_state(pipe, &pShader->state) : NULL;
 }
 
@@ -1053,28 +1075,34 @@ SoSetTargets(D3D10DDI_HDEVICE hDevice,                                     // IN
 
    assert(SOTargets + ClearTargets <= PIPE_MAX_SO_BUFFERS);
 
+   unsigned pipe_offsets[PIPE_MAX_SO_BUFFERS] = {0};
    for (i = 0; i < SOTargets; ++i) {
       Resource *resource = CastResource(phResource[i]);
       struct pipe_resource *buffer = CastPipeResource(phResource[i]);
       struct pipe_stream_output_target *so_target =
          resource ? resource->so_target : NULL;
+      const unsigned req_off = pOffsets ? pOffsets[i] : 0u;
+      const bool append = (req_off == 0xffffffffu);
+      const unsigned byte_off = append ? (so_target ? so_target->buffer_offset : 0u) : req_off;
 
       if (buffer) {
-         unsigned buffer_size = buffer->width0;
+         unsigned buffer_size = buffer->width0 > byte_off ? (buffer->width0 - byte_off) : 0u;
 
          if (!so_target ||
              so_target->buffer != buffer ||
+             so_target->buffer_offset != byte_off ||
              so_target->buffer_size != buffer_size) {
             if (so_target) {
                pipe_so_target_reference(&so_target, NULL);
             }
             so_target = pipe->create_stream_output_target(pipe, buffer,
-                                                          0,/*buffer offset*/
+                                                          byte_off,
                                                           buffer_size);
             resource->so_target = so_target;
          }
       }
       pDevice->so_targets[i] = so_target;
+      pipe_offsets[i] = append ? 0xffffffffu : 0u;
    }
 
    for (i = 0; i < ClearTargets; ++i) {
@@ -1087,7 +1115,7 @@ SoSetTargets(D3D10DDI_HDEVICE hDevice,                                     // IN
    }
 
    pipe->set_stream_output_targets(pipe, SOTargets, pDevice->so_targets,
-                                   pOffsets, MESA_PRIM_UNKNOWN);
+                                   pipe_offsets, MESA_PRIM_UNKNOWN);
 }
 
 

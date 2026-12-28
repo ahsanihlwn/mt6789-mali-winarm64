@@ -111,7 +111,8 @@ CreateRenderTargetView(
    switch (pCreateRenderTargetView->ResourceDimension) {
    case D3D10DDIRESOURCE_BUFFER:
       LOG_UNSUPPORTED("Render target view into buffer!");
-      SetError(hDevice, E_NOTIMPL);
+      pipe_resource_reference(&desc.texture, NULL);
+      SetError(hDevice, E_OUTOFMEMORY);
       return;
    case D3D10DDIRESOURCE_TEXTURE1D:
       ASSERT(pCreateRenderTargetView->Tex1D.ArraySize != (UINT)-1);
@@ -166,6 +167,8 @@ CreateRenderTargetView(
  * ----------------------------------------------------------------------
  */
 
+static void BindDepthStencilState(Device *pDevice);
+
 void APIENTRY
 DestroyRenderTargetView(D3D10DDI_HDEVICE hDevice,                       // IN
                         D3D10DDI_HRENDERTARGETVIEW hRenderTargetView)   // IN
@@ -175,9 +178,30 @@ DestroyRenderTargetView(D3D10DDI_HDEVICE hDevice,                       // IN
    Device *pDevice = CastDevice(hDevice);
    RenderTargetView *pRTView = CastRenderTargetView(hRenderTargetView);
 
+   bool fb_dirty = false;
    for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
-      if (pDevice->bound_rtvs[i] == pRTView)
+      if (pDevice->bound_rtvs[i] == pRTView) {
          pDevice->bound_rtvs[i] = NULL;
+         if (pDevice->fb.cbufs[i].texture) {
+            pipe_resource_reference(&pDevice->fb.cbufs[i].texture, NULL);
+            memset(&pDevice->fb.cbufs[i], 0, sizeof(pDevice->fb.cbufs[i]));
+            fb_dirty = true;
+         }
+      }
+   }
+   if (fb_dirty) {
+      unsigned nr_cbufs = 0;
+      for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
+         if (pDevice->fb.cbufs[i].texture)
+            nr_cbufs = i + 1;
+      }
+      pDevice->fb.nr_cbufs = nr_cbufs;
+      unsigned width, height;
+      util_framebuffer_min_size(&pDevice->fb, &width, &height);
+      pDevice->fb.width = width;
+      pDevice->fb.height = height;
+      if (pDevice->pipe)
+         pDevice->pipe->set_framebuffer_state(pDevice->pipe, &pDevice->fb);
    }
    if (pRTView->owner) {
       list_delinit(&pRTView->link);
@@ -439,8 +463,21 @@ DestroyDepthStencilView(D3D10DDI_HDEVICE hDevice,                       // IN
    Device *pDevice = CastDevice(hDevice);
    DepthStencilView *pDSView = CastDepthStencilView(hDepthStencilView);
 
-   if (pDevice->bound_dsv == pDSView)
+   if (pDevice->bound_dsv == pDSView) {
       pDevice->bound_dsv = NULL;
+      if (pDevice->fb.zsbuf.texture) {
+         pipe_resource_reference(&pDevice->fb.zsbuf.texture, NULL);
+         memset(&pDevice->fb.zsbuf, 0, sizeof(pDevice->fb.zsbuf));
+         unsigned width, height;
+         util_framebuffer_min_size(&pDevice->fb, &width, &height);
+         pDevice->fb.width = width;
+         pDevice->fb.height = height;
+         if (pDevice->pipe) {
+            pDevice->pipe->set_framebuffer_state(pDevice->pipe, &pDevice->fb);
+            BindDepthStencilState(pDevice);
+         }
+      }
+   }
    if (pDSView->owner) {
       list_delinit(&pDSView->link);
       pDSView->owner = NULL;

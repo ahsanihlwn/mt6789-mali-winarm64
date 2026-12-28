@@ -33,7 +33,7 @@
 
 #include "Resource.h"
 #include "../../drivers/panfrost/pan_public.h"
-#include "../../../../../../windrv/wddm/include/mali_wddm_allocation.h"
+#include "mali_wddm_allocation.h"
 #include "Format.h"
 #include "State.h"
 #include "Query.h"
@@ -348,13 +348,13 @@ WaitForSharedPaging(Device *device, UINT64 ticket)
       wait.FenceValueArray = &ticket;
       wait.hAsyncEvent = event;
       const HRESULT hr = wait_callback(device->hDevice, &wait);
-      const bool signaled = SUCCEEDED(hr) && WaitForSingleObject(event, 3000) == WAIT_OBJECT_0;
+      const bool signaled = SUCCEEDED(hr) && WaitForSingleObject(event, 5000) == WAIT_OBJECT_0;
       CloseHandle(event);
       return signaled && *completed >= ticket;
    }
 
    // Older runtimes may omit the monitored-fence callback.
-   const ULONGLONG until = GetTickCount64() + 3000;
+   const ULONGLONG until = GetTickCount64() + 5000;
    while (*completed < ticket && GetTickCount64() < until)
       Sleep(1);
    return *completed >= ticket;
@@ -466,7 +466,8 @@ CreateSharedBgra(Device *device, const D3D10DDIARG_CREATERESOURCE *create,
                             0x00000400u | /* RESTRICT_SHARED_RESOURCE */
                             0x00000800u | /* SHARED_NTHANDLE */
                             0x00001000u | /* RESTRICT_SHARED_RESOURCE_DRIVER */
-                            0x00020000u;  /* DISPLAYABLE_SURFACE */
+                            0x00020000u | /* DISPLAYABLE_SURFACE */
+                            0x00040000u;  /* SHARED_EXCLUSIVE_WRITER */
    const bool isShared = (create->MiscFlags & (D3D10_DDI_RESOURCE_MISC_SHARED | 0x00000800u)) != 0;
    const bool isPresent = (create->BindFlags & D3D10_DDI_BIND_PRESENT) != 0;
    const bool disallowedPrimary = create->pPrimaryDesc &&

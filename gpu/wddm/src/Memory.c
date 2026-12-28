@@ -394,7 +394,8 @@ MtkWddmMemoryCreateAllocation(PVOID deviceContext, DXGKARG_CREATEALLOCATION *arg
             (!surface && (!desc || info->PrivateDriverDataSize != sizeof(*desc) ||
                           desc->Size != sizeof(*desc))) ||
             (desc->SegmentId != MALI_WDDM_APERTURE_SEGMENT && !local) ||
-            (desc->Flags & ~(MTK_ALLOC_FLAG_CPU_VISIBLE | MTK_ALLOC_FLAG_EXECUTABLE)) ||
+            (desc->Flags & ~(MTK_ALLOC_FLAG_CPU_VISIBLE | MTK_ALLOC_FLAG_EXECUTABLE | MTK_ALLOC_FLAG_CACHED)) ||
+            ((desc->Flags & MTK_ALLOC_FLAG_CACHED) && !(desc->Flags & MTK_ALLOC_FLAG_CPU_VISIBLE)) ||
             (desc->Alignment && desc->Alignment != PAGE_SIZE) ||
             !desc->AllocationSize || (desc->AllocationSize & (PAGE_SIZE - 1u)) ||
             desc->AllocationSize > adapter->GpuAccessibleRam)) {
@@ -454,6 +455,7 @@ MtkWddmMemoryCreateAllocation(PVOID deviceContext, DXGKARG_CREATEALLOCATION *arg
         info->PhysicalAdapterIndex = 0;
         info->FlagsWddm2.Value = 0;
         info->FlagsWddm2.CpuVisible = !!(desc->Flags & MTK_ALLOC_FLAG_CPU_VISIBLE);
+        info->FlagsWddm2.Cached = (!primary && !local && (desc->Flags & MTK_ALLOC_FLAG_CACHED)) ? 1 : 0;
         info->FlagsWddm2.DisableLargePageMapping = TRUE;
 #ifdef MALI_WDDM_PRESENT_RESIDENCY
         if (primary) {

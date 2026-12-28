@@ -692,7 +692,7 @@ bool MaliValhallUploadCompiledShader(MaliGpuBridge *bridge,
 
         MaliV9ShaderProgramParams sp = {0};
         sp.stage = compiled->v9_stage;
-        sp.reg_alloc = MALI_V9_REG_ALLOC_32_PER_THREAD;
+        sp.reg_alloc = compiled->use_64_regs ? MALI_V9_REG_ALLOC_64_PER_THREAD : MALI_V9_REG_ALLOC_32_PER_THREAD;
         sp.ftz_mode = MALI_V9_FTZ_DX11;
         sp.preload_mask = compiled->preload_mask;
         sp.binary_va = code_va;

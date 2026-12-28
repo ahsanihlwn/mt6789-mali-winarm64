@@ -57,7 +57,7 @@ extern "C" {
 #define MALI_CTRL_MAGIC_SET_TUNING     0x4D435432u /* 'MCT2' */
 #define MALI_CTRL_MAGIC_RESET_TUNING   0x4D435433u /* 'MCT3' */
 
-/* MT6789 (Helio G99) safe hardware OPP bounds (from MtkClockData.h) */
+/* MediaTek MT6789 safe hardware OPP bounds (from MtkClockData.h) */
 #define MALI_CTRL_HW_MIN_HZ            390000000u  /* 390 MHz idle OPP */
 #define MALI_CTRL_HW_MAX_SAFE_HZ       990000000u  /* 990 MHz @ 850 mV nominal boot max */
 #define MALI_CTRL_HW_MAX_TABLE_HZ      1100000000u /* 1100 MHz @ 900 mV stock table max (opt-in) */
