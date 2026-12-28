@@ -32,7 +32,7 @@
 
 
 #include "DriverIncludes.h"
-#include "../../../../../../windrv/wddm/include/mali_wddm_allocation.h"
+#include "mali_wddm_allocation.h"
 #include "util/list.h"
 #include "util/u_hash_table.h"
 #include "cso_cache/cso_context.h"
@@ -99,6 +99,11 @@ struct Device
    struct pipe_stream_output_target *draw_so_target;
    Shader *bound_empty_gs;
    Shader *bound_vs;
+   /* Cached VS CSO variant with attached passthrough-GS stream output for
+    * drivers without geometry shaders (e.g. Panfrost Valhall v9 XFB). */
+   void *so_vs_handle;
+   Shader *so_vs_key;
+   Shader *so_gs_key;
 
    unsigned max_dual_source_render_targets;
 

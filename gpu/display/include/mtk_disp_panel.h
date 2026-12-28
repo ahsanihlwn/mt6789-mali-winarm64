@@ -7,7 +7,7 @@
  * or a byte blob - never code.
  *
  * That is not a stylistic choice: it is how the vendor does it (device tree
- * properties, see DISPLAY-MMSYS-REGS.md) and how Qualcomm does it on Windows
+ * properties, see DISPLAY-MMSYS-REGS.md) and standard WDDM panel contracts
  * (base INF + OEM extension INF). A Windows driver that hard-codes one panel
  * is not portable; one that reads a descriptor is.
  *

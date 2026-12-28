@@ -201,6 +201,16 @@ NTSTATUS MaliHwInitializeMappedGpu(_In_ PMALI_KMD_DEVICE Ctx, _In_ PVOID Registe
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    if (Soc->Regions[MTK_REGION_MFG_TOP].Size != 0) {
+        PHYSICAL_ADDRESS MfgTopAddress;
+        MfgTopAddress.QuadPart = Soc->Regions[MTK_REGION_MFG_TOP].Base;
+        Ctx->MapSize[MTK_REGION_MFG_TOP] = Soc->Regions[MTK_REGION_MFG_TOP].Size;
+        Ctx->Base[MTK_REGION_MFG_TOP] = MmMapIoSpaceEx(
+            MfgTopAddress, Ctx->MapSize[MTK_REGION_MFG_TOP], PAGE_READWRITE | PAGE_NOCACHE);
+        if (!Ctx->Base[MTK_REGION_MFG_TOP])
+            Ctx->MapSize[MTK_REGION_MFG_TOP] = 0;
+    }
+
     Ctx->PowerState = MALI_POWER_OFF;
     return STATUS_SUCCESS;
 }

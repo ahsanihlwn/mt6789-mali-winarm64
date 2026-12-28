@@ -226,6 +226,9 @@ struct pan_win_shader_cache {
    volatile LONG misses;
    volatile LONG stores;
    volatile LONG disk_writes;
+#ifdef PANFROST_EXP_GL46
+   volatile LONG corrupt_evictions;
+#endif
    struct pan_win_ram_set sets[PAN_WIN_CACHE_SETS];
 };
 
@@ -550,8 +553,12 @@ pan_win_disk_lookup(struct pan_win_shader_cache *wc,
 
 done:
    CloseHandle(h);
-   if (corrupt)
+   if (corrupt) {
       DeleteFileW(file_path);
+#ifdef PANFROST_EXP_GL46
+      InterlockedIncrement(&wc->corrupt_evictions);
+#endif
+   }
    if (ok)
       pan_win_ram_insert(wc, key, code_buf, hdr.binary_size, &info, &sysvals);
    free(code_buf);
@@ -636,11 +643,26 @@ pan_win_try_root(struct pan_win_shader_cache *wc, const wchar_t *base,
    if (!base || !base[0])
       return false;
 
+#ifdef PANFROST_EXP_GL46
+#if defined(_M_ARM64) || defined(__aarch64__)
+   const wchar_t *arch = L"arm64";
+#elif defined(_M_X64) || defined(__x86_64__)
+   const wchar_t *arch = L"x64";
+#else
+   const wchar_t *arch = L"x86";
+#endif
+#else
    const wchar_t *arch = (sizeof(void *) == 8) ? L"arm64" : L"x86";
+#endif
    int n;
    if (append_subdirs) {
+#ifdef PANFROST_EXP_GL46
+      n = _snwprintf(wc->root_dir, PAN_WIN_CACHE_PATH_CAP,
+                     L"%ls\\RennsProject\\MaliShaderCacheExp\\v1\\%ls", base, arch);
+#else
       n = _snwprintf(wc->root_dir, PAN_WIN_CACHE_PATH_CAP,
                      L"%ls\\RennsProject\\MaliShaderCache\\v1\\%ls", base, arch);
+#endif
    } else {
       n = _snwprintf(wc->root_dir, PAN_WIN_CACHE_PATH_CAP,
                      L"%ls\\v1\\%ls", base, arch);
@@ -708,7 +730,11 @@ panfrost_disk_cache_init(struct panfrost_screen *screen)
    if (!screen)
       return;
 
-   if (pan_win_env_flag_enabled(L"MALI_SHADER_CACHE_DISABLE")) {
+   if (pan_win_env_flag_enabled(L"MALI_SHADER_CACHE_DISABLE")
+#ifdef PANFROST_EXP_GL46
+       || pan_win_env_flag_enabled(L"PANFROST_EXP_CACHE_DISABLE")
+#endif
+   ) {
       screen->disk_cache = NULL;
       return;
    }
@@ -721,14 +747,22 @@ panfrost_disk_cache_init(struct panfrost_screen *screen)
    }
 
    InitializeSRWLock(&wc->lock);
-   wc->stats_enabled = pan_win_env_flag_enabled(L"MALI_SHADER_CACHE_STATS");
+   wc->stats_enabled = pan_win_env_flag_enabled(L"MALI_SHADER_CACHE_STATS")
+#ifdef PANFROST_EXP_GL46
+                       || pan_win_env_flag_enabled(L"PANFROST_EXP_CACHE_STATS")
+#endif
+   ;
 
    /* Build a deterministic driver + ABI + PE-image fingerprint so any driver
     * rebuild, struct layout change, or compiler flag change automatically
     * invalidates stale cached shaders. */
    struct mesa_blake3 fp;
    _mesa_blake3_init(&fp);
+#ifdef PANFROST_EXP_GL46
+   static const char tag[] = "RPMS-exp-gl46-v2|" __DATE__ "|" __TIME__;
+#else
    static const char tag[] = "RPMS-v1|" __DATE__ "|" __TIME__;
+#endif
    _mesa_blake3_update(&fp, tag, sizeof(tag));
 
    const char *renderer = screen->base.get_name(&screen->base);
@@ -769,9 +803,18 @@ panfrost_disk_cache_init(struct panfrost_screen *screen)
    _mesa_blake3_final(&fp, wc->driver_fingerprint);
 
    wchar_t env_dir[MAX_PATH];
-   DWORD n = GetEnvironmentVariableW(L"MALI_SHADER_CACHE_DIR", env_dir, MAX_PATH);
+   DWORD n = 0;
+#ifdef PANFROST_EXP_GL46
+   n = GetEnvironmentVariableW(L"PANFROST_EXP_CACHE_DIR", env_dir, MAX_PATH);
    if (n > 0 && n < MAX_PATH) {
       wc->disk_enabled = pan_win_try_root(wc, env_dir, false);
+   }
+#endif
+   if (!wc->disk_enabled) {
+      n = GetEnvironmentVariableW(L"MALI_SHADER_CACHE_DIR", env_dir, MAX_PATH);
+      if (n > 0 && n < MAX_PATH) {
+         wc->disk_enabled = pan_win_try_root(wc, env_dir, false);
+      }
    }
    if (!wc->disk_enabled) {
       n = GetEnvironmentVariableW(L"LOCALAPPDATA", env_dir, MAX_PATH);
@@ -813,6 +856,50 @@ panfrost_disk_cache_destroy(struct panfrost_screen *screen)
 
    free(wc);
 }
+
+#ifdef PANFROST_EXP_GL46
+#include "pan_exp_gl46.h"
+
+void
+pan_exp_disk_cache_get_stats(struct disk_cache *cache,
+                             struct pan_exp_cache_stats *out)
+{
+   if (!out)
+      return;
+   memset(out, 0, sizeof(*out));
+   if (!cache)
+      return;
+   const struct pan_win_shader_cache *wc =
+      (const struct pan_win_shader_cache *)cache;
+   out->ram_hits = (uint32_t)wc->ram_hits;
+   out->disk_hits = (uint32_t)wc->disk_hits;
+   out->misses = (uint32_t)wc->misses;
+   out->stores = (uint32_t)wc->stores;
+   out->disk_writes = (uint32_t)wc->disk_writes;
+   out->corrupt_evictions = (uint32_t)wc->corrupt_evictions;
+   out->disk_enabled = wc->disk_enabled;
+}
+
+bool
+pan_exp_disk_cache_get_entry_path(struct disk_cache *cache,
+                                  const struct panfrost_uncompiled_shader *uncompiled,
+                                  const struct panfrost_shader_key *key,
+                                  wchar_t *out_path, size_t out_path_cap)
+{
+   if (!cache || !uncompiled || !key || !out_path || out_path_cap == 0)
+      return false;
+   const struct pan_win_shader_cache *wc =
+      (const struct pan_win_shader_cache *)cache;
+   if (!wc->disk_enabled)
+      return false;
+   uint8_t cache_key[BLAKE3_OUT_LEN];
+   pan_win_compute_key(wc, uncompiled, key, cache_key);
+   wchar_t bucket_dir[PAN_WIN_CACHE_PATH_CAP];
+   return pan_win_build_entry_paths(wc, cache_key, bucket_dir,
+                                    PAN_WIN_CACHE_PATH_CAP,
+                                    out_path, out_path_cap);
+}
+#endif
 
 #else
 

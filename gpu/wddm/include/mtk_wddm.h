@@ -177,7 +177,9 @@ typedef struct _MTK_WDDM_CREATE_ALLOCATION_PRIVATE_DATA2 {
 } MTK_WDDM_CREATE_ALLOCATION_PRIVATE_DATA2;
 
 #define MTK_ALLOC_FLAG_NONE          0x00000000
-#define MTK_ALLOC_FLAG_CACHED        0x00000001
+#ifndef MTK_ALLOC_FLAG_CACHED
+#define MTK_ALLOC_FLAG_CACHED        0x00000001u
+#endif
 #define MTK_ALLOC_FLAG_UNCACHED      0x00000002
 #define MTK_ALLOC_FLAG_PROTECTED     0x00000004
 #define MTK_ALLOC_FLAG_SPARSE        0x00000010
@@ -394,7 +396,7 @@ typedef struct _MALI_WDDM_ENGINE_STATE {
     volatile LONG64 CompositorCreations;
     volatile LONG64 CompositorGraphicsCompleted;
     UINT64 LoadedRoot;
-    BOOLEAN PageTableDirty;
+    volatile LONG PageTableDirty;
 #ifdef MALI_WDDM_PAGING_COPY
     UINT64 PagingSourceRoot;
 #endif

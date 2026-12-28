@@ -34,6 +34,9 @@
 #include "pan_public.h"
 #include "pan_resource.h"
 #include "pan_screen.h"
+#ifdef PANFROST_EXP_GL46
+#include "pan_exp_gl46.h"
+#endif
 #include "pan_compiler.h"
 #include "pan_util.h"
 #include "pan_trace.h"
@@ -682,8 +685,13 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
 
    struct panfrost_device *dev = &screen->dev;
 
-   /* Our GL 3.x implementation is WIP */
-   bool is_gl3 = dev->debug & PAN_DBG_GL3;
+   /* Our GL 3.x implementation is WIP; enable GL 3.x (GLSL 330) by default on
+    * Windows Valhall v9+ direct WGL builds unless opted out via PANFROST_WIN32_GL3=0. */
+   bool is_gl3 = (dev->debug & PAN_DBG_GL3) != 0;
+#ifdef _WIN32
+   if (dev->arch >= 9 && debug_get_bool_option("PANFROST_WIN32_GL3", true))
+      is_gl3 = true;
+#endif
 
    unsigned max_tib_size =
       pan_query_tib_size(dev->model);
@@ -949,6 +957,9 @@ panfrost_destroy_screen(struct pipe_screen *pscreen)
    struct panfrost_screen *screen = pan_screen(pscreen);
 
    panfrost_resource_screen_destroy(pscreen);
+#ifdef PANFROST_EXP_GL46
+   pan_exp_gl46_screen_destroy(pscreen);
+#endif
    panfrost_pool_cleanup(&screen->mempools.bin);
    panfrost_pool_cleanup(&screen->mempools.desc);
 
@@ -1166,6 +1177,10 @@ panfrost_create_screen(int fd, const struct pipe_screen_config *config,
    for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; i++)
       screen->base.nir_options[i] =
          pan_get_nir_shader_compiler_options(dev->arch, i, false);
+
+#ifdef PANFROST_EXP_GL46
+   pan_exp_gl46_screen_init(screen);
+#endif
 
    switch (dev->arch) {
    case 4:

@@ -87,7 +87,7 @@ MaliEvaluateLoadForPeriod(MALI_LOAD_POLICY *state,
     const uint32_t queued = current->QueuedHardwareJobs;
     uint64_t oldestAge = 0;
 
-    if (!frame || frame > UINT64_MAX / 120u || current->QpcFrequency != previous->QpcFrequency ||
+    if (!frame || frame > UINT64_MAX / 180u || current->QpcFrequency != previous->QpcFrequency ||
         current->Epoch != previous->Epoch || current->SampleQpc <= previous->SampleQpc ||
         elapsed < frame / 2 || elapsed > frame * 4 || elapsed > UINT64_MAX / 35u ||
         current->BusyQpc < previous->BusyQpc || busy > elapsed ||
@@ -101,15 +101,15 @@ MaliEvaluateLoadForPeriod(MALI_LOAD_POLICY *state,
         oldestAge = current->QueueSampleQpc - current->OldestQueuedQpc;
 
     /* Interactive Windows UI (DWM window drag, Acrylic blur, Start Menu,
-     * Task View) often sits at 12-16% GPU busy during active 60 Hz flips.
-     * Raise immediately at >=12.5% GPU busy over 1 frame and require true
-     * idle (<6.25% busy and empty queue) for 2.0 s (120 frames) before
-     * dropping back to 390 MHz so mid-drag/mid-animation downshifts never
-     * occur. Thermal gate still downshifts immediately. */
-    state->HighBusyQpc = (busy * 8u >= elapsed) ? state->HighBusyQpc + elapsed : 0;
+     * OOBE transitions, Settings) can sit at 10-16% GPU busy during active
+     * 60 Hz flips. Raise immediately at >=10% GPU busy over 1 frame and hold
+     * for 3.0 s (180 frames) of true idle (<6.25% busy and empty queue) before
+     * dropping back to 390 MHz so mid-transition/scroll downshifts never occur.
+     * Thermal gate still downshifts immediately. */
+    state->HighBusyQpc = (busy * 10u >= elapsed) ? state->HighBusyQpc + elapsed : 0;
     state->LowIdleQpc = (!queued && busy * 16u < elapsed) ? state->LowIdleQpc + elapsed : 0;
 
-    if ((oldestAge >= frame / 2u && busy * 8u >= elapsed) || queued >= 2u) {
+    if ((oldestAge >= frame / 3u && busy * 10u >= elapsed) || queued >= 2u) {
         state->HighBusyQpc = 0;
         return MaliLoadRaiseQueue;
     }
@@ -117,7 +117,7 @@ MaliEvaluateLoadForPeriod(MALI_LOAD_POLICY *state,
         state->HighBusyQpc = 0;
         return MaliLoadRaiseBusy;
     }
-    if (state->LowIdleQpc >= frame * 120u) {
+    if (state->LowIdleQpc >= frame * 180u) {
         state->LowIdleQpc = 0;
         return MaliLoadLowerIdle;
     }

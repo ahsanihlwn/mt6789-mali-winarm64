@@ -20,6 +20,10 @@
 #define MALI_L2_MMU_CONFIG_LIMIT_MASK 0x0003FF80u
 #define MALI_JM_IDVS_GROUP_SIZE_DEFAULT (0xFu << 16)
 #define MALI_SC_VAR_ALGORITHM (1u << 29)
+/* Stock MT6789 gpufreq_mt6789.c (__gpufreq_set_timestamp):
+ * MFG_TIMESTAMP (MFG_TOP + 0x130): bit[0]=enable, bit[1]=SoC 26 MHz timer. */
+#define MALI_MFG_TIMESTAMP_OFS 0x130u
+#define MALI_MFG_TIMESTAMP_SOC 0x00000003u
 
 static NTSTATUS
 MaliSetGpuConfigBits(PMALI_KMD_DEVICE hardware, ULONG offset, ULONG bits)
@@ -70,8 +74,23 @@ MaliWddmApplyPostResetConfig(MTK_WDDM_DEVICE_EXTENSION *adapter)
                                   MALI_SC_VAR_ALGORITHM);
     if (!NT_SUCCESS(status))
         return status;
-    return MaliSetGpuConfigBits(adapter->Hardware, MALI_JM_CONFIG,
-                                MALI_JM_IDVS_GROUP_SIZE_DEFAULT);
+    status = MaliSetGpuConfigBits(adapter->Hardware, MALI_JM_CONFIG,
+                                  MALI_JM_IDVS_GROUP_SIZE_DEFAULT);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    /* Enable MT6789 MFG_TOP 26 MHz SoC timestamp feed + Mali Valhall JM
+     * CYCLE_COUNT_START so GPU_TIMESTAMP_HI/LO (0x09C/0x098) ticks for
+     * DxgkDdiCalibrateGpuClock and direct OpenGL ARB_timer_query. Non-fatal. */
+    if (adapter->Hardware->Soc &&
+        adapter->Hardware->Soc->SocId == MALI_SOC_MT6789 &&
+        adapter->Hardware->Base[MTK_REGION_MFG_TOP]) {
+        (VOID)MaliHwWriteReg(adapter->Hardware, MTK_REGION_MFG_TOP,
+                             MALI_MFG_TIMESTAMP_OFS, MALI_MFG_TIMESTAMP_SOC);
+    }
+    (VOID)MaliHwWriteReg(adapter->Hardware, MTK_REGION_GPU,
+                         MALI_GPU_COMMAND, MALI_GPU_COMMAND_CYCLE_COUNT_START);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS

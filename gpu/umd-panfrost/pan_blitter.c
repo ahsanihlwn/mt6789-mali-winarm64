@@ -14,6 +14,9 @@
 #endif
 #include "pan_blitter.h"
 #include "pan_context.h"
+#ifdef PANFROST_EXP_GL46
+#include "pan_exp_gl46.h"
+#endif
 #include "pan_public.h"
 #include "pan_resource.h"
 #include "pan_trace.h"
@@ -156,6 +159,14 @@ panfrost_blitter_save(struct panfrost_context *ctx,
    util_blitter_save_vertex_elements(blitter, ctx->vertex);
    util_blitter_save_vertex_shader(blitter,
                                    ctx->uncompiled[MESA_SHADER_VERTEX]);
+#ifdef PANFROST_EXP_GL46
+   {
+      struct pan_exp_gl46_ctx *ext = pan_exp_gl46_get_ctx(&ctx->base);
+      util_blitter_save_geometry_shader(blitter, ext ? ext->bound_gs : NULL);
+      util_blitter_save_tessctrl_shader(blitter, ext ? ext->bound_tcs : NULL);
+      util_blitter_save_tesseval_shader(blitter, ext ? ext->bound_tes : NULL);
+   }
+#endif
    util_blitter_save_rasterizer(blitter, ctx->rasterizer);
    util_blitter_save_viewport(blitter, &ctx->pipe_viewport);
    util_blitter_save_so_targets(blitter, 0, NULL, 0);

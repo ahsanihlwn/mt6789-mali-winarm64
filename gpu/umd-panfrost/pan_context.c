@@ -11,6 +11,9 @@
 
 #include "pan_bo.h"
 #include "pan_context.h"
+#ifdef PANFROST_EXP_GL46
+#include "pan_exp_gl46.h"
+#endif
 #include "pan_minmax_cache.h"
 
 #include "util/format/u_format.h"
@@ -610,6 +613,10 @@ panfrost_destroy(struct pipe_context *pipe)
 
    struct panfrost_context *panfrost = pan_context(pipe);
    struct panfrost_device *dev = pan_device(pipe->screen);
+
+#ifdef PANFROST_EXP_GL46
+   pan_exp_gl46_context_destroy(pipe);
+#endif
 
    pan_screen(pipe->screen)->vtbl.context_cleanup(panfrost);
 
@@ -1227,6 +1234,10 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    if (ret)
       goto failed;
+
+#ifdef PANFROST_EXP_GL46
+   pan_exp_gl46_context_init(gallium);
+#endif
 
    return gallium;
 

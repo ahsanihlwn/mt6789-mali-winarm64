@@ -49,6 +49,317 @@ extern "C" int __cdecl mali_drm_signal_wddm_sync_node0(uint32_t sync_handle, uin
 extern "C" void __cdecl mali_drm_flush_wddm_batch(void);
 extern "C" void __cdecl mali_drm_drain_wddm(void);
 
+/* ----------------------------------------------------------------------
+ * Automatic background / occluded / minimized frame pacing for D3D9/10/11
+ * apps (excluding DWM, shell, and headless processes). Uses only dynamic
+ * GetModuleHandleA lookups so zero new static DLL dependencies are added.
+ * Disable with MALI_BG_PACING=0; tune via MALI_BG_INVISIBLE_MS / MALI_BG_PARTIAL_MS.
+ * ---------------------------------------------------------------------- */
+namespace {
+
+enum MaliBgState {
+   MALI_BG_FOREGROUND = 0,
+   MALI_BG_PARTIAL    = 1,
+   MALI_BG_INVISIBLE  = 2,
+};
+
+typedef HWND    (WINAPI *PfnGetForegroundWindow)(void);
+typedef DWORD   (WINAPI *PfnGetWindowThreadProcessId)(HWND, LPDWORD);
+typedef BOOL    (WINAPI *PfnEnumWindows)(WNDENUMPROC, LPARAM);
+typedef BOOL    (WINAPI *PfnEnumChildWindows)(HWND, WNDENUMPROC, LPARAM);
+typedef BOOL    (WINAPI *PfnIsWindowVisible)(HWND);
+typedef BOOL    (WINAPI *PfnIsIconic)(HWND);
+typedef BOOL    (WINAPI *PfnGetWindowRect)(HWND, LPRECT);
+typedef int     (WINAPI *PfnGetClassNameA)(HWND, LPSTR, int);
+typedef HRESULT (WINAPI *PfnDwmGetWindowAttribute)(HWND, DWORD, PVOID, DWORD);
+
+struct MaliBgPacer {
+   LONG init_state; /* 0=uninit, 1=initing, 2=ready */
+   bool enabled;
+   DWORD my_pid;
+   DWORD invisible_ms;
+   DWORD partial_ms;
+   LONGLONG qpc_freq;
+   LONGLONG check_interval_ticks;
+   SRWLOCK lock;
+   LONGLONG last_check_qpc;
+   LONGLONG last_present_qpc;
+   HWND last_fg;
+   int cached_state;
+
+   PfnGetForegroundWindow pGetForegroundWindow;
+   PfnGetWindowThreadProcessId pGetWindowThreadProcessId;
+   PfnEnumWindows pEnumWindows;
+   PfnEnumChildWindows pEnumChildWindows;
+   PfnIsWindowVisible pIsWindowVisible;
+   PfnIsIconic pIsIconic;
+   PfnGetWindowRect pGetWindowRect;
+   PfnGetClassNameA pGetClassNameA;
+   PfnDwmGetWindowAttribute pDwmGetWindowAttribute;
+};
+
+static MaliBgPacer g_bg_pacer = {};
+
+static bool
+IsExcludedSystemProcess(void)
+{
+   char path[MAX_PATH] = {};
+   DWORD n = GetModuleFileNameA(NULL, path, ARRAYSIZE(path));
+   if (!n || n >= ARRAYSIZE(path))
+      return true;
+   const char *base = path;
+   for (const char *p = path; *p; ++p) {
+      if (*p == '\\' || *p == '/')
+         base = p + 1;
+   }
+   static const char *const kExcluded[] = {
+      "dwm.exe",
+      "csrss.exe",
+      "winlogon.exe",
+      "LogonUI.exe",
+      "LockApp.exe",
+      "explorer.exe",
+      "sihost.exe",
+      "ShellHost.exe",
+      "ShellExperienceHost.exe",
+      "StartMenuExperienceHost.exe",
+      "SearchHost.exe",
+      "TextInputHost.exe",
+      "ApplicationFrameHost.exe",
+      "Taskmgr.exe",
+   };
+   for (size_t i = 0; i < ARRAYSIZE(kExcluded); ++i) {
+      if (_stricmp(base, kExcluded[i]) == 0)
+         return true;
+   }
+   return false;
+}
+
+static bool
+EnsureBgPacerReady(void)
+{
+   LONG st = InterlockedCompareExchange(&g_bg_pacer.init_state, 0, 0);
+   if (st == 2)
+      return g_bg_pacer.enabled;
+   if (InterlockedCompareExchange(&g_bg_pacer.init_state, 1, 0) == 0) {
+      InitializeSRWLock(&g_bg_pacer.lock);
+      g_bg_pacer.my_pid = GetCurrentProcessId();
+      g_bg_pacer.invisible_ms = 200u; /* ~5 FPS when minimized/cloaked/fully covered */
+      g_bg_pacer.partial_ms = 66u;    /* ~15 FPS when unfocused but partially visible */
+
+      char env[16] = {};
+      bool disabled = (GetEnvironmentVariableA("MALI_BG_PACING", env, sizeof(env)) == 1 && env[0] == '0');
+      if (GetEnvironmentVariableA("MALI_BG_INVISIBLE_MS", env, sizeof(env)) > 0) {
+         int v = atoi(env);
+         if (v >= 0 && v <= 1000)
+            g_bg_pacer.invisible_ms = (DWORD)v;
+      }
+      if (GetEnvironmentVariableA("MALI_BG_PARTIAL_MS", env, sizeof(env)) > 0) {
+         int v = atoi(env);
+         if (v >= 0 && v <= 500)
+            g_bg_pacer.partial_ms = (DWORD)v;
+      }
+
+      LARGE_INTEGER freq = {};
+      HMODULE user32 = disabled || IsExcludedSystemProcess() ? NULL : GetModuleHandleA("user32.dll");
+      if (user32 && QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+         g_bg_pacer.pGetForegroundWindow =
+            (PfnGetForegroundWindow)GetProcAddress(user32, "GetForegroundWindow");
+         g_bg_pacer.pGetWindowThreadProcessId =
+            (PfnGetWindowThreadProcessId)GetProcAddress(user32, "GetWindowThreadProcessId");
+         g_bg_pacer.pEnumWindows =
+            (PfnEnumWindows)GetProcAddress(user32, "EnumWindows");
+         g_bg_pacer.pEnumChildWindows =
+            (PfnEnumChildWindows)GetProcAddress(user32, "EnumChildWindows");
+         g_bg_pacer.pIsWindowVisible =
+            (PfnIsWindowVisible)GetProcAddress(user32, "IsWindowVisible");
+         g_bg_pacer.pIsIconic =
+            (PfnIsIconic)GetProcAddress(user32, "IsIconic");
+         g_bg_pacer.pGetWindowRect =
+            (PfnGetWindowRect)GetProcAddress(user32, "GetWindowRect");
+         g_bg_pacer.pGetClassNameA =
+            (PfnGetClassNameA)GetProcAddress(user32, "GetClassNameA");
+         HMODULE dwmapi = GetModuleHandleA("dwmapi.dll");
+         if (dwmapi) {
+            g_bg_pacer.pDwmGetWindowAttribute =
+               (PfnDwmGetWindowAttribute)GetProcAddress(dwmapi, "DwmGetWindowAttribute");
+         }
+         if (g_bg_pacer.pGetForegroundWindow && g_bg_pacer.pGetWindowThreadProcessId &&
+             g_bg_pacer.pEnumWindows && g_bg_pacer.pEnumChildWindows &&
+             g_bg_pacer.pIsWindowVisible && g_bg_pacer.pIsIconic &&
+             g_bg_pacer.pGetWindowRect && g_bg_pacer.pGetClassNameA) {
+            g_bg_pacer.qpc_freq = freq.QuadPart;
+            g_bg_pacer.check_interval_ticks = (freq.QuadPart * 150ll) / 1000ll;
+            g_bg_pacer.enabled = true;
+         }
+      }
+      InterlockedExchange(&g_bg_pacer.init_state, 2);
+   } else {
+      while (InterlockedCompareExchange(&g_bg_pacer.init_state, 0, 0) != 2)
+         SwitchToThread();
+   }
+   return g_bg_pacer.enabled;
+}
+
+struct ChildPidCtx {
+   DWORD target_pid;
+   bool found;
+};
+
+static BOOL CALLBACK
+CheckChildBelongsToPid(HWND hwnd, LPARAM lParam)
+{
+   ChildPidCtx *ctx = reinterpret_cast<ChildPidCtx *>(lParam);
+   DWORD pid = 0;
+   g_bg_pacer.pGetWindowThreadProcessId(hwnd, &pid);
+   if (pid == ctx->target_pid) {
+      ctx->found = true;
+      return FALSE;
+   }
+   return TRUE;
+}
+
+static bool
+WindowHostsPid(HWND hwnd, DWORD target_pid)
+{
+   DWORD pid = 0;
+   g_bg_pacer.pGetWindowThreadProcessId(hwnd, &pid);
+   if (pid == target_pid)
+      return true;
+   char cls[40] = {};
+   if (g_bg_pacer.pGetClassNameA(hwnd, cls, ARRAYSIZE(cls)) > 0 &&
+       strcmp(cls, "ApplicationFrameWindow") == 0) {
+      ChildPidCtx ctx = { target_pid, false };
+      g_bg_pacer.pEnumChildWindows(hwnd, CheckChildBelongsToPid, reinterpret_cast<LPARAM>(&ctx));
+      return ctx.found;
+   }
+   return false;
+}
+
+static bool
+IsWindowCloaked(HWND hwnd)
+{
+   if (!g_bg_pacer.pDwmGetWindowAttribute)
+      return false;
+   DWORD cloaked = 0;
+   if (SUCCEEDED(g_bg_pacer.pDwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked))))
+      return cloaked != 0;
+   return false;
+}
+
+struct OwnWinScanCtx {
+   DWORD my_pid;
+   bool fg_can_cover;
+   RECT fg_rect;
+   bool found_any;
+   bool any_partially_visible;
+};
+
+static BOOL CALLBACK
+ScanOwnTopLevelWindows(HWND hwnd, LPARAM lParam)
+{
+   OwnWinScanCtx *ctx = reinterpret_cast<OwnWinScanCtx *>(lParam);
+   if (!WindowHostsPid(hwnd, ctx->my_pid))
+      return TRUE;
+   RECT r = {};
+   if (!g_bg_pacer.pGetWindowRect(hwnd, &r))
+      return TRUE;
+   const int w = r.right - r.left;
+   const int h = r.bottom - r.top;
+   const bool iconic = g_bg_pacer.pIsIconic(hwnd) != FALSE;
+   if (!iconic && (w < 64 || h < 64))
+      return TRUE;
+   ctx->found_any = true;
+   if (!g_bg_pacer.pIsWindowVisible(hwnd) || iconic || IsWindowCloaked(hwnd))
+      return TRUE;
+   if (ctx->fg_can_cover &&
+       ctx->fg_rect.left <= r.left + 8 && ctx->fg_rect.top <= r.top + 8 &&
+       ctx->fg_rect.right >= r.right - 8 && ctx->fg_rect.bottom >= r.bottom - 8) {
+      return TRUE; /* Fully occluded behind the foreground window. */
+   }
+   ctx->any_partially_visible = true;
+   return FALSE;
+}
+
+static int
+ClassifyCurrentBgState(HWND fg)
+{
+   if (!fg)
+      return MALI_BG_FOREGROUND;
+   if (WindowHostsPid(fg, g_bg_pacer.my_pid))
+      return MALI_BG_FOREGROUND;
+
+   OwnWinScanCtx scan = {};
+   scan.my_pid = g_bg_pacer.my_pid;
+   if (g_bg_pacer.pIsWindowVisible(fg) && !g_bg_pacer.pIsIconic(fg) && !IsWindowCloaked(fg) &&
+       g_bg_pacer.pGetWindowRect(fg, &scan.fg_rect)) {
+      char cls[40] = {};
+      g_bg_pacer.pGetClassNameA(fg, cls, ARRAYSIZE(cls));
+      /* Desktop/taskbar windows sit below normal apps in Z-order and cannot cover them. */
+      if (strcmp(cls, "Progman") != 0 && strcmp(cls, "WorkerW") != 0 &&
+          strcmp(cls, "Shell_TrayWnd") != 0 && strcmp(cls, "Shell_SecondaryTrayWnd") != 0) {
+         scan.fg_can_cover = true;
+      }
+   }
+
+   g_bg_pacer.pEnumWindows(ScanOwnTopLevelWindows, reinterpret_cast<LPARAM>(&scan));
+   if (!scan.found_any)
+      return MALI_BG_FOREGROUND; /* Headless / offscreen process: never pace. */
+   return scan.any_partially_visible ? MALI_BG_PARTIAL : MALI_BG_INVISIBLE;
+}
+
+} /* anonymous namespace */
+
+extern "C" void
+MaliPaceBackgroundPresent(void)
+{
+   if (!EnsureBgPacerReady())
+      return;
+
+   LARGE_INTEGER now = {};
+   QueryPerformanceCounter(&now);
+   HWND fg = g_bg_pacer.pGetForegroundWindow();
+
+   AcquireSRWLockExclusive(&g_bg_pacer.lock);
+   int state = g_bg_pacer.cached_state;
+   if (fg != g_bg_pacer.last_fg ||
+       (now.QuadPart - g_bg_pacer.last_check_qpc) >= g_bg_pacer.check_interval_ticks) {
+      ReleaseSRWLockExclusive(&g_bg_pacer.lock);
+      state = ClassifyCurrentBgState(fg);
+      AcquireSRWLockExclusive(&g_bg_pacer.lock);
+      g_bg_pacer.cached_state = state;
+      g_bg_pacer.last_fg = fg;
+      g_bg_pacer.last_check_qpc = now.QuadPart;
+   }
+   const LONGLONG prev = g_bg_pacer.last_present_qpc;
+   if (state == MALI_BG_FOREGROUND) {
+      g_bg_pacer.last_present_qpc = now.QuadPart;
+      ReleaseSRWLockExclusive(&g_bg_pacer.lock);
+      return;
+   }
+   ReleaseSRWLockExclusive(&g_bg_pacer.lock);
+
+   const DWORD targetMs = (state == MALI_BG_INVISIBLE) ? g_bg_pacer.invisible_ms : g_bg_pacer.partial_ms;
+   if (targetMs > 0 && prev > 0) {
+      const LONGLONG targetTicks = (g_bg_pacer.qpc_freq * (LONGLONG)targetMs) / 1000ll;
+      const LONGLONG deadline = prev + targetTicks;
+      while (now.QuadPart < deadline) {
+         LONGLONG remMs = ((deadline - now.QuadPart) * 1000ll) / g_bg_pacer.qpc_freq;
+         if (remMs <= 0)
+            break;
+         Sleep((DWORD)(remMs > 25 ? 25 : remMs));
+         if (g_bg_pacer.pGetForegroundWindow() != fg)
+            break; /* Instant wake on focus switch. */
+         QueryPerformanceCounter(&now);
+      }
+   }
+
+   QueryPerformanceCounter(&now);
+   AcquireSRWLockExclusive(&g_bg_pacer.lock);
+   g_bg_pacer.last_present_qpc = now.QuadPart;
+   ReleaseSRWLockExclusive(&g_bg_pacer.lock);
+}
+
 static HRESULT
 FlushForDxgi(struct pipe_context *pipe)
 {
@@ -66,7 +377,13 @@ FlushForDxgi(struct pipe_context *pipe)
 
    const bool complete = screen->fence_finish(screen, pipe, fence, 3000000000ull);
    screen->fence_reference(screen, &fence, NULL);
-   return complete ? S_OK : DXGI_ERROR_WAS_STILL_DRAWING;
+   if (!complete) {
+      /* Blocking Present/Blt must not fail with DXGI_ERROR_WAS_STILL_DRAWING
+       * under transient multi-process contention or DXGI/XAML tears down the
+       * SwapChain and leaves ApplicationFrameHost's solid accent backdrop stuck. */
+      mali_drm_drain_wddm();
+   }
+   return S_OK;
 }
 
 static bool
@@ -146,8 +463,9 @@ FlushAndOrderDxgiPresent(Device *device)
       }
 
       device->pipe->flush(device->pipe, NULL, 0);
-      const UINT64 val = ++device->present_sync_value;
+      const UINT64 val = device->present_sync_value + 1u;
       if (mali_drm_signal_wddm_sync_node0(device->hKmtPresentSync, val)) {
+         device->present_sync_value = val;
          D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU gpuWait = {};
          gpuWait.hContext = device->hContext;
          gpuWait.ObjectCount = 1;
@@ -232,10 +550,20 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
               pDstResource ? pDstResource->runtime_allocation : 0,
               pDstResource ? (unsigned)pDstResource->scanout_primary : 0);
    }
+   /* DXGI_PRESENT_TEST / occluded UWP minimize-restore probes invoke _Present
+    * with neither Blt nor Flip set. Flush cleanly and return S_OK instead of
+    * DXGI_ERROR_UNSUPPORTED, which causes XAML to tear down the SwapChain. */
+   if (pSrcResource && !pPresentData->Flags.Blt && !pPresentData->Flags.Flip) {
+      device->pipe->flush(device->pipe, NULL, 0);
+      mali_drm_flush_wddm_batch();
+      MaliPaceBackgroundPresent();
+      return S_OK;
+   }
+
    if (pSrcResource && pSrcResource->scanout_primary && pPresentData->Flags.Flip) {
       auto *callbacks = device->pDXGIBaseCallbacks;
       if (!callbacks || !callbacks->pfnPresentCb || !pSrcResource->runtime_allocation ||
-          pPresentData->Flags.Blt || pPresentData->Flags.AllowTearing ||
+          pPresentData->Flags.Blt ||
           pPresentData->Flags.TemporaryMono || pPresentData->Flags.PreferRight ||
           pPresentData->SrcSubResourceIndex || pPresentData->hDstResource ||
           !device->KTCallbacks.pfnCreateContextVirtualCb || !device->KTCallbacks.pfnDestroyContextCb)
@@ -260,7 +588,10 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
       present.hSrcAllocation = pSrcResource->runtime_allocation;
       present.hContext = device->hContext;
       present.pDXGIContext = pPresentData->pDXGIContext;
-      return callbacks->pfnPresentCb(device->hDevice, &present);
+      const HRESULT hr = callbacks->pfnPresentCb(device->hDevice, &present);
+      if (SUCCEEDED(hr))
+         MaliPaceBackgroundPresent();
+      return hr;
    }
 
    if (pSrcResource && pDstResource && pPresentData->Flags.Blt && !pPresentData->Flags.Flip &&
@@ -283,15 +614,18 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
          if (!pDstResource->gdi_compatible && !pDstResource->scanout_primary) {
             device->pipe->flush(device->pipe, NULL, 0);
             mali_drm_flush_wddm_batch();
+            MaliPaceBackgroundPresent();
             return S_OK;
          }
-         return FlushForDxgi(device->pipe);
+         const HRESULT hr = FlushForDxgi(device->pipe);
+         if (SUCCEEDED(hr))
+            MaliPaceBackgroundPresent();
+         return hr;
       }
    }
 
    if (pSrcResource && !pDstResource &&
-       ((pPresentData->Flags.Blt && !pPresentData->Flags.Flip) ||
-        (pPresentData->Flags.Flip && !pPresentData->Flags.Blt)) &&
+       (pPresentData->Flags.Blt || pPresentData->Flags.Flip) &&
        pSrcResource->runtime_allocation && !pSrcResource->scanout_primary &&
        pSrcResource->resource && !pPresentData->SrcSubResourceIndex) {
       auto *callbacks = device->pDXGIBaseCallbacks;
@@ -312,13 +646,20 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
          present.hSrcAllocation = pSrcResource->runtime_allocation;
          present.hContext = device->hContext;
          present.pDXGIContext = pPresentData->pDXGIContext;
-         return callbacks->pfnPresentCb(device->hDevice, &present);
+         const HRESULT hr = callbacks->pfnPresentCb(device->hDevice, &present);
+         if (SUCCEEDED(hr))
+            MaliPaceBackgroundPresent();
+         return hr;
       }
    }
 
    if (pSrcResource && !pDstResource && pPresentData->Flags.Blt && !pPresentData->Flags.Flip &&
-       pSrcResource->scanout_primary && pSrcResource->resource && !pPresentData->SrcSubResourceIndex)
-      return FlushForDxgi(device->pipe);
+       pSrcResource->scanout_primary && pSrcResource->resource && !pPresentData->SrcSubResourceIndex) {
+      const HRESULT hr = FlushForDxgi(device->pipe);
+      if (SUCCEEDED(hr))
+         MaliPaceBackgroundPresent();
+      return hr;
+   }
 
    if (!device->pipe->screen->flush_frontbuffer) {
       static LONG reported;
@@ -333,6 +674,7 @@ _Present(DXGI_DDI_ARG_PRESENT *pPresentData)
    device->pipe->screen->flush_frontbuffer(device->pipe->screen, device->pipe, 
       pSrcResource->resource, 0, 0, pPresentData->pDXGIContext, 0, NULL);
 
+   MaliPaceBackgroundPresent();
    return S_OK;
 }
 
@@ -694,9 +1036,7 @@ _Blt(DXGI_DDI_ARG_BLT *Blt)
        !DxgiBltColorFormat(src->format) || !DxgiBltColorFormat(dst->format) ||
        (!flags.Convert && util_format_linear(src->format) != util_format_linear(dst->format)) ||
        (src->nr_samples > 1) != bool(flags.Resolve) || dst->nr_samples > 1 ||
-       src->last_level || dst->last_level ||
-       Blt->DstRight <= Blt->DstLeft || Blt->DstBottom <= Blt->DstTop ||
-       Blt->DstRight > dst->width0 || Blt->DstBottom > dst->height0) {
+       src->last_level || dst->last_level) {
       static LONG reported;
       if (InterlockedExchange(&reported, 1) == 0)
          fprintf(stderr, "MALI_DXGI_BLT unsupported resources src_format=%u dst_format=%u\n",
@@ -704,12 +1044,30 @@ _Blt(DXGI_DDI_ARG_BLT *Blt)
       return DXGI_ERROR_UNSUPPORTED;
    }
 
-   const unsigned width = Blt->DstRight - Blt->DstLeft;
-   const unsigned height = Blt->DstBottom - Blt->DstTop;
+   /* Clamp transient live-resize/minimize destination rects cleanly instead of
+    * failing with DXGI_ERROR_UNSUPPORTED and tearing down the SwapChain. */
+   INT dstLeft = Blt->DstLeft;
+   INT dstTop = Blt->DstTop;
+   INT dstRight = Blt->DstRight;
+   INT dstBottom = Blt->DstBottom;
+   if (dstLeft < 0) dstLeft = 0;
+   if (dstTop < 0) dstTop = 0;
+   if (dstRight > (INT)dst->width0) dstRight = (INT)dst->width0;
+   if (dstBottom > (INT)dst->height0) dstBottom = (INT)dst->height0;
+   if (dstRight <= dstLeft || dstBottom <= dstTop) {
+      device->pipe->flush(device->pipe, NULL, 0);
+      mali_drm_flush_wddm_batch();
+      return S_OK;
+   }
+
+   const unsigned width = (unsigned)(dstRight - dstLeft);
+   const unsigned height = (unsigned)(dstBottom - dstTop);
    const unsigned quarterTurns = Blt->Rotate - DXGI_DDI_MODE_ROTATION_IDENTITY;
    const unsigned rotatedWidth = quarterTurns & 1 ? src->height0 : src->width0;
    const unsigned rotatedHeight = quarterTurns & 1 ? src->width0 : src->height0;
-   if (!flags.Stretch && (width != rotatedWidth || height != rotatedHeight)) {
+   const bool clamped = (dstLeft != Blt->DstLeft || dstTop != Blt->DstTop ||
+                         dstRight != Blt->DstRight || dstBottom != Blt->DstBottom);
+   if (!flags.Stretch && !clamped && (width != rotatedWidth || height != rotatedHeight)) {
       static LONG reported;
       if (InterlockedExchange(&reported, 1) == 0)
          fprintf(stderr, "MALI_DXGI_BLT unsupported size src=%ux%u dst=%ux%u\n",
@@ -734,12 +1092,19 @@ _Blt(DXGI_DDI_ARG_BLT *Blt)
    struct pipe_blit_info info = {};
    info.src.resource = src;
    info.src.format = srcFormat;
-   u_box_origin_2d(src->width0, src->height0, &info.src.box);
+   if (!flags.Stretch && clamped && !quarterTurns) {
+      const unsigned copyW = MIN2(width, src->width0);
+      const unsigned copyH = MIN2(height, src->height0);
+      u_box_origin_2d(copyW, copyH, &info.src.box);
+      u_box_2d(dstLeft, dstTop, copyW, copyH, &info.dst.box);
+   } else {
+      u_box_origin_2d(src->width0, src->height0, &info.src.box);
+      u_box_2d(dstLeft, dstTop, width, height, &info.dst.box);
+   }
    info.dst.resource = dst;
    info.dst.format = dst->format;
-   u_box_2d(Blt->DstLeft, Blt->DstTop, width, height, &info.dst.box);
    info.mask = PIPE_MASK_RGBA;
-   info.filter = flags.Stretch ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+   info.filter = (flags.Stretch || (clamped && quarterTurns)) ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
    /* Gallium resolves the samples in the same draw that writes the
     * destination, including scaling or a format conversion if requested. */
    if (quarterTurns) {
@@ -760,5 +1125,7 @@ _Blt(DXGI_DDI_ARG_BLT *Blt)
    if (InterlockedExchange(&reported, 1) == 0)
       fprintf(stderr, "MALI_DXGI_REDIRECTION blit %ux%u to %ux%u\n",
               src->width0, src->height0, width, height);
+   if (flags.Present)
+      MaliPaceBackgroundPresent();
    return S_OK;
 }

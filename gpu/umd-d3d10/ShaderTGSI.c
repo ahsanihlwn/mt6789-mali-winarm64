@@ -70,11 +70,11 @@ static struct dx10_opcode_xlate opcode_xlate[D3D10_SB_NUM_OPCODES] = {
    {D3D10_SB_OPCODE_BREAKC,                           OF_UINT,  TGSI_EXPAND},
    {D3D10_SB_OPCODE_CALL,                             OF_UINT,  TGSI_EXPAND},
    {D3D10_SB_OPCODE_CALLC,                            OF_UINT,  TGSI_EXPAND},
-   {D3D10_SB_OPCODE_CASE,                             OF_UINT,  TGSI_OPCODE_CASE},
-   {D3D10_SB_OPCODE_CONTINUE,                         OF_FLOAT, TGSI_OPCODE_CONT},
+   {D3D10_SB_OPCODE_CASE,                             OF_UINT,  TGSI_EXPAND},
+   {D3D10_SB_OPCODE_CONTINUE,                         OF_FLOAT, TGSI_EXPAND},
    {D3D10_SB_OPCODE_CONTINUEC,                        OF_UINT,  TGSI_EXPAND},
    {D3D10_SB_OPCODE_CUT,                              OF_FLOAT, TGSI_EXPAND},
-   {D3D10_SB_OPCODE_DEFAULT,                          OF_FLOAT, TGSI_OPCODE_DEFAULT},
+   {D3D10_SB_OPCODE_DEFAULT,                          OF_FLOAT, TGSI_EXPAND},
    {D3D10_SB_OPCODE_DERIV_RTX,                        OF_FLOAT, TGSI_OPCODE_DDX},
    {D3D10_SB_OPCODE_DERIV_RTY,                        OF_FLOAT, TGSI_OPCODE_DDY},
    {D3D10_SB_OPCODE_DISCARD,                          OF_UINT,  TGSI_EXPAND},
@@ -86,8 +86,8 @@ static struct dx10_opcode_xlate opcode_xlate[D3D10_SB_NUM_OPCODES] = {
    {D3D10_SB_OPCODE_EMIT,                             OF_FLOAT, TGSI_EXPAND},
    {D3D10_SB_OPCODE_EMITTHENCUT,                      OF_FLOAT, TGSI_EXPAND},
    {D3D10_SB_OPCODE_ENDIF,                            OF_FLOAT, TGSI_OPCODE_ENDIF},
-   {D3D10_SB_OPCODE_ENDLOOP,                          OF_FLOAT, TGSI_OPCODE_ENDLOOP},
-   {D3D10_SB_OPCODE_ENDSWITCH,                        OF_FLOAT, TGSI_OPCODE_ENDSWITCH},
+   {D3D10_SB_OPCODE_ENDLOOP,                          OF_FLOAT, TGSI_EXPAND},
+   {D3D10_SB_OPCODE_ENDSWITCH,                        OF_FLOAT, TGSI_EXPAND},
    {D3D10_SB_OPCODE_EQ,                               OF_FLOAT, TGSI_OPCODE_FSEQ},
    {D3D10_SB_OPCODE_EXP,                              OF_FLOAT, TGSI_EXPAND},
    {D3D10_SB_OPCODE_FRC,                              OF_FLOAT, TGSI_OPCODE_FRC},
@@ -112,7 +112,7 @@ static struct dx10_opcode_xlate opcode_xlate[D3D10_SB_NUM_OPCODES] = {
    {D3D10_SB_OPCODE_LD,                               OF_UINT,  TGSI_EXPAND},
    {D3D10_SB_OPCODE_LD_MS,                            OF_UINT,  TGSI_EXPAND},
    {D3D10_SB_OPCODE_LOG,                              OF_FLOAT, TGSI_EXPAND},
-   {D3D10_SB_OPCODE_LOOP,                             OF_FLOAT, TGSI_OPCODE_BGNLOOP},
+   {D3D10_SB_OPCODE_LOOP,                             OF_FLOAT, TGSI_EXPAND},
    {D3D10_SB_OPCODE_LT,                               OF_FLOAT, TGSI_OPCODE_FSLT},
    {D3D10_SB_OPCODE_MAD,                              OF_FLOAT, TGSI_OPCODE_MAD},
    {D3D10_SB_OPCODE_MIN,                              OF_FLOAT, TGSI_OPCODE_MIN},
@@ -140,7 +140,7 @@ static struct dx10_opcode_xlate opcode_xlate[D3D10_SB_NUM_OPCODES] = {
    {D3D10_SB_OPCODE_SAMPLE_D,                         OF_FLOAT, TGSI_EXPAND},
    {D3D10_SB_OPCODE_SAMPLE_B,                         OF_FLOAT, TGSI_EXPAND},
    {D3D10_SB_OPCODE_SQRT,                             OF_FLOAT, TGSI_EXPAND},
-   {D3D10_SB_OPCODE_SWITCH,                           OF_UINT,  TGSI_OPCODE_SWITCH},
+   {D3D10_SB_OPCODE_SWITCH,                           OF_UINT,  TGSI_EXPAND},
    {D3D10_SB_OPCODE_SINCOS,                           OF_FLOAT, TGSI_EXPAND},
    {D3D10_SB_OPCODE_UDIV,                             OF_UINT,  TGSI_EXPAND},
    {D3D10_SB_OPCODE_ULT,                              OF_UINT,  TGSI_OPCODE_USLT},
@@ -195,6 +195,19 @@ static struct dx10_opcode_xlate opcode_xlate[D3D10_SB_NUM_OPCODES] = {
 #define SHADER_MAX_RESOURCES PIPE_MAX_SHADER_SAMPLER_VIEWS
 #define SHADER_MAX_SAMPLERS PIPE_MAX_SAMPLERS
 #define SHADER_MAX_INDEXABLE_TEMPS 4096
+#define SHADER_MAX_SWITCH_DEPTH 16
+
+struct Shader_switch {
+   struct ureg_dst sel;
+   struct ureg_dst active;
+   struct ureg_dst is_default;
+   struct ureg_dst cont_flag;
+   unsigned loop_depth;
+   bool has_default;
+   bool has_cont;
+   bool in_case_block;
+   bool pending_label;
+};
 
 struct Shader_call {
    unsigned d3d_label;
@@ -254,6 +267,10 @@ struct Shader_xlate {
    struct Shader_label *labels;
    uint num_labels;
    uint max_labels;
+
+   struct Shader_switch switches[SHADER_MAX_SWITCH_DEPTH];
+   uint switch_depth;
+   uint loop_depth;
 };
 
 static uint
@@ -1345,6 +1362,22 @@ Shader_tgsi_translate(const unsigned *code,
       assert(opcode.type < D3D10_SB_NUM_OPCODES);
       ox = &opcode_xlate[opcode.type];
 
+      /* If a SWITCH has one or more pending CASE/DEFAULT labels and we reached
+       * the first body instruction at the switch's loop level, open the guarded
+       * UIF block now so fallthrough and grouped cases share one clean branch. */
+      if (sx->switch_depth > 0 &&
+          opcode.type != D3D10_SB_OPCODE_CASE &&
+          opcode.type != D3D10_SB_OPCODE_DEFAULT &&
+          opcode.type != D3D10_SB_OPCODE_ENDSWITCH) {
+         struct Shader_switch *sw = &sx->switches[sx->switch_depth - 1];
+         if (sw->pending_label && sx->loop_depth == sw->loop_depth) {
+            unsigned label = 0;
+            ureg_UIF(ureg, ureg_scalar(ureg_src(sw->active), TGSI_SWIZZLE_X), &label);
+            sw->in_case_block = true;
+            sw->pending_label = false;
+         }
+      }
+
       switch (opcode.type) {
       case D3D10_SB_OPCODE_EXP:
          expand_unary_to_scalarf(ureg, ureg_EX2, sx, &opcode);
@@ -2335,6 +2368,203 @@ Shader_tgsi_translate(const unsigned *code,
          }
       }
          break;
+      case D3D10_SB_OPCODE_LOOP: {
+         unsigned label = 0;
+         sx->loop_depth++;
+         ureg_BGNLOOP(ureg, &label);
+      }
+         break;
+      case D3D10_SB_OPCODE_ENDLOOP: {
+         unsigned label = 0;
+         ureg_ENDLOOP(ureg, &label);
+         if (sx->loop_depth > 0) {
+            sx->loop_depth--;
+         }
+      }
+         break;
+      case D3D10_SB_OPCODE_CONTINUE:
+         if (sx->switch_depth > 0 &&
+             sx->loop_depth == sx->switches[sx->switch_depth - 1].loop_depth) {
+            struct Shader_switch *sw = &sx->switches[sx->switch_depth - 1];
+            if (sw->has_cont) {
+               ureg_MOV(ureg, ureg_writemask(sw->cont_flag, TGSI_WRITEMASK_X),
+                        ureg_imm1u(ureg, ~0u));
+            }
+            ureg_BRK(ureg);
+         } else {
+            ureg_CONT(ureg);
+         }
+         break;
+      case D3D10_SB_OPCODE_SWITCH: {
+         /* Lower DXBC SWITCH/CASE/DEFAULT/ENDSWITCH to structured BGNLOOP +
+          * UIF/ENDIF/BRK/ENDLOOP because Mesa's tgsi_to_nir does not implement
+          * TGSI_OPCODE_SWITCH/CASE/DEFAULT/ENDSWITCH and aborts on them. */
+         struct Shader_parser scan = parser;
+         struct Shader_opcode sc;
+         unsigned sw_nest = 0;
+         unsigned lp_nest = 0;
+         bool has_default = false;
+         bool has_cont = false;
+         unsigned label = 0;
+         struct Shader_switch *sw;
+
+         assert(sx->switch_depth < SHADER_MAX_SWITCH_DEPTH);
+         if (sx->switch_depth >= SHADER_MAX_SWITCH_DEPTH) {
+            break;
+         }
+
+         /* Pass 1: discover whether this switch has a DEFAULT label or a
+          * CONTINUE/CONTINUEC targeting an enclosing loop. */
+         while (Shader_parse_opcode(&scan, &sc)) {
+            if (sc.type == D3D10_SB_OPCODE_SWITCH) {
+               sw_nest++;
+            } else if (sc.type == D3D10_SB_OPCODE_ENDSWITCH) {
+               if (sw_nest == 0) {
+                  Shader_opcode_free(&sc);
+                  break;
+               }
+               sw_nest--;
+            } else if (sc.type == D3D10_SB_OPCODE_LOOP) {
+               lp_nest++;
+            } else if (sc.type == D3D10_SB_OPCODE_ENDLOOP) {
+               if (lp_nest > 0) {
+                  lp_nest--;
+               }
+            } else if (sc.type == D3D10_SB_OPCODE_DEFAULT && sw_nest == 0) {
+               has_default = true;
+            } else if ((sc.type == D3D10_SB_OPCODE_CONTINUE ||
+                        sc.type == D3D10_SB_OPCODE_CONTINUEC) && lp_nest == 0) {
+               has_cont = true;
+            }
+            Shader_opcode_free(&sc);
+         }
+
+         sw = &sx->switches[sx->switch_depth++];
+         memset(sw, 0, sizeof(*sw));
+         sw->loop_depth = sx->loop_depth;
+         sw->has_default = has_default;
+         sw->has_cont = has_cont;
+         sw->sel = ureg_DECL_temporary(ureg);
+         sw->active = ureg_DECL_temporary(ureg);
+
+         ureg_MOV(ureg, ureg_writemask(sw->sel, TGSI_WRITEMASK_X),
+                  ureg_scalar(translate_src_operand(sx, &opcode.src[0], OF_UINT),
+                              TGSI_SWIZZLE_X));
+         ureg_MOV(ureg, ureg_writemask(sw->active, TGSI_WRITEMASK_X),
+                  ureg_imm1u(ureg, 0u));
+
+         if (has_default) {
+            struct ureg_dst ne_tmp = ureg_DECL_temporary(ureg);
+            sw->is_default = ureg_DECL_temporary(ureg);
+            ureg_MOV(ureg, ureg_writemask(sw->is_default, TGSI_WRITEMASK_X),
+                     ureg_imm1u(ureg, ~0u));
+            scan = parser;
+            sw_nest = 0;
+            while (Shader_parse_opcode(&scan, &sc)) {
+               if (sc.type == D3D10_SB_OPCODE_SWITCH) {
+                  sw_nest++;
+               } else if (sc.type == D3D10_SB_OPCODE_ENDSWITCH) {
+                  if (sw_nest == 0) {
+                     Shader_opcode_free(&sc);
+                     break;
+                  }
+                  sw_nest--;
+               } else if (sc.type == D3D10_SB_OPCODE_CASE && sw_nest == 0) {
+                  struct ureg_src cval =
+                     ureg_scalar(translate_src_operand(sx, &sc.src[0], OF_UINT),
+                                 TGSI_SWIZZLE_X);
+                  ureg_USNE(ureg, ureg_writemask(ne_tmp, TGSI_WRITEMASK_X),
+                            ureg_scalar(ureg_src(sw->sel), TGSI_SWIZZLE_X),
+                            cval);
+                  ureg_AND(ureg, ureg_writemask(sw->is_default, TGSI_WRITEMASK_X),
+                           ureg_scalar(ureg_src(sw->is_default), TGSI_SWIZZLE_X),
+                           ureg_scalar(ureg_src(ne_tmp), TGSI_SWIZZLE_X));
+               }
+               Shader_opcode_free(&sc);
+            }
+            ureg_release_temporary(ureg, ne_tmp);
+         }
+
+         if (has_cont) {
+            sw->cont_flag = ureg_DECL_temporary(ureg);
+            ureg_MOV(ureg, ureg_writemask(sw->cont_flag, TGSI_WRITEMASK_X),
+                     ureg_imm1u(ureg, 0u));
+         }
+
+         ureg_BGNLOOP(ureg, &label);
+      }
+         break;
+      case D3D10_SB_OPCODE_CASE: {
+         if (sx->switch_depth > 0) {
+            struct Shader_switch *sw = &sx->switches[sx->switch_depth - 1];
+            struct ureg_dst eq_tmp = ureg_DECL_temporary(ureg);
+            if (sw->in_case_block) {
+               ureg_ENDIF(ureg);
+               sw->in_case_block = false;
+            }
+            ureg_USEQ(ureg, ureg_writemask(eq_tmp, TGSI_WRITEMASK_X),
+                      ureg_scalar(ureg_src(sw->sel), TGSI_SWIZZLE_X),
+                      ureg_scalar(translate_src_operand(sx, &opcode.src[0], OF_UINT),
+                                  TGSI_SWIZZLE_X));
+            ureg_OR(ureg, ureg_writemask(sw->active, TGSI_WRITEMASK_X),
+                    ureg_scalar(ureg_src(sw->active), TGSI_SWIZZLE_X),
+                    ureg_scalar(ureg_src(eq_tmp), TGSI_SWIZZLE_X));
+            ureg_release_temporary(ureg, eq_tmp);
+            sw->pending_label = true;
+         }
+      }
+         break;
+      case D3D10_SB_OPCODE_DEFAULT: {
+         if (sx->switch_depth > 0) {
+            struct Shader_switch *sw = &sx->switches[sx->switch_depth - 1];
+            if (sw->in_case_block) {
+               ureg_ENDIF(ureg);
+               sw->in_case_block = false;
+            }
+            if (sw->has_default) {
+               ureg_OR(ureg, ureg_writemask(sw->active, TGSI_WRITEMASK_X),
+                       ureg_scalar(ureg_src(sw->active), TGSI_SWIZZLE_X),
+                       ureg_scalar(ureg_src(sw->is_default), TGSI_SWIZZLE_X));
+            }
+            sw->pending_label = true;
+         }
+      }
+         break;
+      case D3D10_SB_OPCODE_ENDSWITCH: {
+         if (sx->switch_depth > 0) {
+            struct Shader_switch sw = sx->switches[--sx->switch_depth];
+            unsigned label = 0;
+            if (sw.in_case_block) {
+               ureg_ENDIF(ureg);
+            }
+            ureg_BRK(ureg);
+            ureg_ENDLOOP(ureg, &label);
+            ureg_release_temporary(ureg, sw.sel);
+            ureg_release_temporary(ureg, sw.active);
+            if (sw.has_default) {
+               ureg_release_temporary(ureg, sw.is_default);
+            }
+            if (sw.has_cont) {
+               unsigned clabel = 0;
+               ureg_UIF(ureg, ureg_scalar(ureg_src(sw.cont_flag), TGSI_SWIZZLE_X),
+                        &clabel);
+               if (sx->switch_depth > 0 &&
+                   sx->loop_depth == sx->switches[sx->switch_depth - 1].loop_depth) {
+                  struct Shader_switch *outer = &sx->switches[sx->switch_depth - 1];
+                  if (outer->has_cont) {
+                     ureg_MOV(ureg, ureg_writemask(outer->cont_flag, TGSI_WRITEMASK_X),
+                              ureg_imm1u(ureg, ~0u));
+                  }
+                  ureg_BRK(ureg);
+               } else {
+                  ureg_CONT(ureg);
+               }
+               ureg_ENDIF(ureg);
+               ureg_release_temporary(ureg, sw.cont_flag);
+            }
+         }
+      }
+         break;
       case D3D10_SB_OPCODE_RETC:
       case D3D10_SB_OPCODE_CONTINUEC:
       case D3D10_SB_OPCODE_CALLC:
@@ -2359,7 +2589,17 @@ Shader_tgsi_translate(const unsigned *code,
             ureg_RET(ureg);
             break;
          case D3D10_SB_OPCODE_CONTINUEC:
-            ureg_CONT(ureg);
+            if (sx->switch_depth > 0 &&
+                sx->loop_depth == sx->switches[sx->switch_depth - 1].loop_depth) {
+               struct Shader_switch *sw = &sx->switches[sx->switch_depth - 1];
+               if (sw->has_cont) {
+                  ureg_MOV(ureg, ureg_writemask(sw->cont_flag, TGSI_WRITEMASK_X),
+                           ureg_imm1u(ureg, ~0u));
+               }
+               ureg_BRK(ureg);
+            } else {
+               ureg_CONT(ureg);
+            }
             break;
          case D3D10_SB_OPCODE_CALLC: {
             unsigned label = opcode.src[1].base.index[0].imm;

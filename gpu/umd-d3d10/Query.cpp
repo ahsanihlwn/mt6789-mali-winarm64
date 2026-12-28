@@ -316,7 +316,10 @@ QueryGetData(D3D10DDI_HDEVICE hDevice,                      // IN
          {
             D3D10_DDI_QUERY_DATA_TIMESTAMP_DISJOINT *pResult =
               (D3D10_DDI_QUERY_DATA_TIMESTAMP_DISJOINT *)pData;
-            pResult->Frequency = result.timestamp_disjoint.frequency;
+            /* Gallium PIPE_QUERY_TIMESTAMP returns nanoseconds (1 GHz).
+             * Report 1 GHz when hardware timestamps are active so delta/freq
+             * matches real elapsed seconds cleanly. */
+            pResult->Frequency = result.timestamp_disjoint.frequency ? 1000000000ULL : 0ULL;
             pResult->Disjoint = result.timestamp_disjoint.disjoint;
          }
          break;

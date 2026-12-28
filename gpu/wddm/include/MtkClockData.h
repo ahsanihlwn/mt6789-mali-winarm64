@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * MediaTek MT6789 (Helio G99) GPU nominal OPP table and MFGPLL FHCTL channel.
+ * MediaTek MT6789 GPU nominal OPP table and MFGPLL FHCTL channel.
  * Nominal OPPs require silicon, regulator and thermal qualification.
  */
 #ifndef MTK_CLOCK_DATA_H

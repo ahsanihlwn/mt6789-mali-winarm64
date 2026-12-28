@@ -91,6 +91,7 @@ struct _MALI_WDDM_KMT_DEVICE {
     BOOL WcNoKmtSync;         /* Skip no-op D3DKMTInvalidateCache on WC aperture BOs. */
     UINT KbaseSyncMode; /* 0=coherent (batch non-WB BOs), 1=dirty (MEM_SYNC only), 2=all */
     UINT MaxInFlight;
+    UINT IdleBatchKickoff;    /* Minimum queued pairs before mid-frame flush when GPU is idle. */
     LARGE_INTEGER QpcFreq;
     LONGLONG SpinBudgetTicks;
     LARGE_INTEGER CounterFrequency;
@@ -211,6 +212,12 @@ MALI_WDDM_KMT_DEVICE *MaliWddmKmtOpen(void)
             int depth = atoi(cs);
             if (depth >= 1 && depth <= (int)MAX_ALLOWED_INFLIGHT)
                 device->MaxInFlight = (UINT)depth;
+        }
+        device->IdleBatchKickoff = 8u;
+        if (GetEnvironmentVariableA("MALI_WDDM_IDLE_BATCH", cs, sizeof(cs)) > 0) {
+            int kick = atoi(cs);
+            if (kick >= 1 && kick <= (int)MALI_WDDM_RENDER_PAIR_BATCH_MAX)
+                device->IdleBatchKickoff = (UINT)kick;
         }
         device->KbaseSyncMode = 1u; /* Default: dirty (KBASE_IOCTL_MEM_SYNC + WC coherent, empirically 10/10 verified) */
         if (GetEnvironmentVariableA("MALI_KBASE_SYNC", cs, sizeof(cs)) > 0) {
@@ -1644,7 +1651,7 @@ static BOOL SubmitRenderEx(MALI_WDDM_KMT_DEVICE *device, UINT node, UINT64 job, 
             passed = TRUE;
             const BOOL gpuIdle = allocations && IsNodeFenceSignaled(device, 0, device->SubmittedFence[0]);
             if (device->BatchCount >= MALI_WDDM_RENDER_PAIR_BATCH_MAX ||
-                (gpuIdle && device->BatchCount >= 2u)) {
+                (gpuIdle && device->BatchCount >= device->IdleBatchKickoff)) {
                 if (FlushBatchNode0Locked(device, FALSE, 0, 0)) {
                     const UINT64 fv = device->SubmittedFence[0];
                     /* DXGI Present sync bounds in-flight frames to 2; keep

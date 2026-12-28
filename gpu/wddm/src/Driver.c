@@ -1792,6 +1792,9 @@ static NTSTATUS APIENTRY MaliWddmSetVidPnSourceVisibility(
                     InterlockedIncrement((volatile LONG *)&mutCtx->DispDiag.SetVisShow);
                 else
                     InterlockedIncrement((volatile LONG *)&mutCtx->DispDiag.SetVisHide);
+#ifdef MALI_WDDM_MT6789_DVFS
+                MaliMt6789DvfsSetDisplayHidden(mutCtx, !Args->Visible);
+#endif
             } else {
                 InterlockedIncrement((volatile LONG *)&mutCtx->DispDiag.SetVisFail);
             }
@@ -2811,6 +2814,8 @@ NTSTATUS APIENTRY MtkWddmDxgkAddDevice(
     KeInitializeSpinLock(&ctx->Engine.QueueLock);
 #ifdef MALI_WDDM_MT6789_DVFS
     KeInitializeSpinLock(&ctx->Dvfs.Lock);
+    KeInitializeEvent(&ctx->Dvfs.StopEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&ctx->Dvfs.WakeEvent, SynchronizationEvent, FALSE);
 #endif
     ctx->Engine.StopWorker = TRUE;
     ctx->PhysicalDeviceObject = PhysicalDeviceObject;
@@ -3097,11 +3102,42 @@ NTSTATUS APIENTRY MtkWddmDxgkSetPowerState(
     NTSTATUS status = STATUS_SUCCESS;
 
     UNREFERENCED_PARAMETER(ActionType);
-    if (DeviceUid != DISPLAY_ADAPTER_HW_ID || !ctx->Hardware) {
+    if (DeviceUid != DISPLAY_ADAPTER_HW_ID) {
+#if defined(MALI_WDDM_DISPLAY_CONTROL) && defined(MALI_WDDM_DISPLAY_POWER_CLIENT)
+        const MTK_DISP_FIXED_VIDPN *mode = MaliWddmFixedVidPn(ctx);
+        if (mode && DeviceUid == mode->TargetId &&
+            (DevicePowerState == PowerDeviceD0 || DevicePowerState == PowerDeviceD3)) {
+            const BOOLEAN on = (DevicePowerState == PowerDeviceD0);
+            (VOID)MaliDisplayPowerSetVisibility(&ctx->DisplayPower, on);
+#ifdef MALI_WDDM_MT6789_DVFS
+            MaliMt6789DvfsSetDisplayHidden(ctx, !on);
+#endif
+        }
+#endif
+        return STATUS_SUCCESS;
+    }
+    if (!ctx->Hardware) {
         return STATUS_SUCCESS;
     }
     if (DevicePowerState < PowerDeviceD0 || DevicePowerState > PowerDeviceD3) {
         return STATUS_INVALID_PARAMETER;
+    }
+
+    if (DevicePowerState != PowerDeviceD0) {
+        /* Bounded drain for any tail in-flight GPU job before locking SubmitMutex
+         * and powering down MFG0..MFG3 so ISR/DPC can retire it cleanly. */
+        LARGE_INTEGER step = {.QuadPart = -10000}; /* 1 ms */
+        for (UINT waitMs = 0; waitMs < 150u; ++waitMs) {
+            if (!ctx->Engine.Registers ||
+                InterlockedCompareExchange(&ctx->Engine.State, MaliEngineRunning, MaliEngineRunning) != MaliEngineRunning) {
+                break;
+            }
+            KeDelayExecutionThread(KernelMode, FALSE, &step);
+        }
+#ifdef MALI_WDDM_MT6789_DVFS
+        /* Relax PMIC rails outside SubmitMutex if current OPP is safe at 850 mV. */
+        MaliMt6789DvfsRelaxRailForPowerDown(ctx);
+#endif
     }
 
     KeEnterCriticalRegion();
@@ -3118,13 +3154,16 @@ NTSTATUS APIENTRY MtkWddmDxgkSetPowerState(
         status = MaliWddmPlatformPowerUp(ctx, TRUE);
         if (!NT_SUCCESS(status)) {
             MaliWddmPlatformPowerDown(ctx);
-        }
+        } else {
+            InterlockedExchange(&ctx->Engine.PageTableDirty, TRUE);
 #ifdef MALI_WDDM_MT6789_DVFS
-        else {
             MaliMt6789DvfsResume(ctx);
-        }
 #endif
+            if (ctx->Engine.Worker && !ctx->Engine.StopWorker)
+                KeSetEvent(&ctx->Engine.WakeWorker, IO_NO_INCREMENT, FALSE);
+        }
     } else {
+        InterlockedExchange(&ctx->Engine.NextReady, 0);
 #ifdef MALI_WDDM_DISPLAY_CONTROL
         if (ActionType == PowerActionShutdown ||
             ActionType == PowerActionShutdownReset ||

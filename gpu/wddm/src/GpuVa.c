@@ -429,23 +429,27 @@ static BOOLEAN MaliPagingRootLoaded(const MALI_WDDM_ENGINE_STATE *engine, UINT64
 /* Called at PASSIVE_LEVEL with SubmitMutex held in a critical region. */
 static NTSTATUS MaliWddmFlushPagingRoot(MALI_WDDM_ENGINE_STATE *engine, UINT64 root)
 {
-    LARGE_INTEGER delay = {.QuadPart = -10000}; /* Preserve the reset opportunity on timeout. */
+    LARGE_INTEGER delay = {.QuadPart = -20000}; /* 2 ms step; preserve reset opportunity on timeout. */
     LONG state = InterlockedCompareExchange(&engine->State, MaliEngineIdle, MaliEngineIdle);
-    for (UINT attempt = 0; state == MaliEngineRunning && attempt < 500u; ++attempt) {
+    /* Hold PagingWaitActive across the entire drain so MaliDrainQueueLocked and
+     * ISR chaining never launch new jobs while FLUSH_TLB waits for idle. */
+    InterlockedExchange(&engine->PagingWaitActive, TRUE);
+    for (UINT attempt = 0; state == MaliEngineRunning && attempt < 750u; ++attempt) {
         /* Clear before rechecking so retirement cannot be lost between the
-         * state check and the wait. The mutex prevents another job starting. */
-        InterlockedExchange(&engine->PagingWaitActive, TRUE);
+         * state check and the wait. */
         KeClearEvent(&engine->PagingJobRetired);
         state = InterlockedCompareExchange(&engine->State, MaliEngineIdle, MaliEngineIdle);
         const NTSTATUS wait = state == MaliEngineRunning
             ? KeWaitForSingleObject(&engine->PagingJobRetired, Executive, KernelMode, FALSE, &delay)
             : STATUS_SUCCESS;
-        InterlockedExchange(&engine->PagingWaitActive, FALSE);
         if (wait != STATUS_SUCCESS) {
             ExReleaseFastMutexUnsafe(&engine->SubmitMutex);
             ExAcquireFastMutexUnsafe(&engine->SubmitMutex);
-            if (!MaliPagingRootLoaded(engine, root))
+            if (!MaliPagingRootLoaded(engine, root)) {
+                InterlockedExchange(&engine->PagingWaitActive, FALSE);
+                KeSetEvent(&engine->WakeWorker, IO_VIDEO_INCREMENT, FALSE);
                 return STATUS_SUCCESS;
+            }
         }
         state = InterlockedCompareExchange(&engine->State, MaliEngineIdle, MaliEngineIdle);
     }
@@ -455,6 +459,8 @@ static NTSTATUS MaliWddmFlushPagingRoot(MALI_WDDM_ENGINE_STATE *engine, UINT64 r
          * job. VidMm treats a failed FLUSH_TLB as fatal. */
         engine->LoadedRoot = 0;
     }
+    InterlockedExchange(&engine->PagingWaitActive, FALSE);
+    KeSetEvent(&engine->WakeWorker, IO_VIDEO_INCREMENT, FALSE);
     return STATUS_SUCCESS;
 }
 
@@ -489,11 +495,11 @@ NTSTATUS MtkWddmGpuVaBuildPagingBuffer(
     KeEnterCriticalRegion();
     ExAcquireFastMutexUnsafe(&engine->SubmitMutex);
     if (pBuildPagingBuffer->Operation == DXGK_OPERATION_UPDATE_PAGE_TABLE) {
-        /* VidMm honors PageTableUpdateRequireAddressSpaceIdle for the
-         * address space associated with this CPU mapping. */
+        /* Mark PageTableDirty BEFORE writing PTEs (release-ordered atomic) so a
+         * concurrent ISR on another ARM64 core cannot chain NextJob without
+         * taking SubmitMutex and executing an AS0 TLB flush first. */
+        InterlockedExchange(&engine->PageTableDirty, TRUE);
         status = MaliWddmUpdateCpuPageTable(adapter, &pBuildPagingBuffer->UpdatePageTable);
-        if (NT_SUCCESS(status))
-            engine->PageTableDirty = TRUE;
 #ifdef MALI_WDDM_PRESENT_RESIDENCY
     } else if (pBuildPagingBuffer->Operation == DXGK_OPERATION_NOTIFY_RESIDENCY) {
         status = MaliWddmNotifyPrimaryResidency(adapter, &pBuildPagingBuffer->NotifyResidency);

@@ -224,6 +224,7 @@ MaliWddmSetStablePowerState(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_SETSTABL
         const UINT32 mode = (UINT32)ReadAcquire(&adapter->Dvfs.PowerMode);
         InterlockedExchange(&adapter->Dvfs.PowerMode,
                             (LONG)MaliLoadSetPowerFlag(mode, MaliLoadPowerStable, args->Enabled != 0));
+        KeSetEvent(&adapter->Dvfs.WakeEvent, IO_NO_INCREMENT, FALSE);
         ExReleaseFastMutex(&adapter->Engine.SubmitMutex);
     }
 #else
@@ -280,7 +281,7 @@ MaliWddmFlushIdleTlb(MALI_WDDM_ENGINE_STATE *engine)
     const MALI_AS0_IO as0 = {engine, MaliAsRead, MaliAsWrite, MaliAsStall, 2000};
 
     if (!engine->LoadedRoot || MaliAs0FlushAll(&as0)) {
-        engine->PageTableDirty = FALSE;
+        InterlockedExchange(&engine->PageTableDirty, FALSE);
         return STATUS_SUCCESS;
     }
     MaliRecordJobFault(engine, 5u, 0u, 0u, 0u, engine->ActiveJobAddr, engine->LoadedRoot,
@@ -597,18 +598,18 @@ MaliPrepareJobRoot(MALI_WDDM_ENGINE_STATE *engine, const MALI_AS0_IO *as0,
              as0->Read(as0->Context, MALI_AS0_TRANSTAB + sizeof(UINT32)) == (UINT32)(root >> 32);
     BOOLEAN ready = FALSE;
     if (root) {
-        if (retain && !engine->PageTableDirty) {
+        if (retain && !InterlockedCompareExchange(&engine->PageTableDirty, 0, 0)) {
             /* Same process root and no page-table update since last job.
              * MaliProgramJob already sets START/END_FLUSH_CLEAN_INVALIDATE. */
             ready = TRUE;
         } else if (retain) {
             ready = MaliAs0FlushAll(as0);
             if (ready)
-                engine->PageTableDirty = FALSE;
+                InterlockedExchange(&engine->PageTableDirty, FALSE);
         } else {
             ready = MaliAs0Switch(as0, root, MALI_AS0_CACHE_DEFAULT, MALI_AS0_NONCOHERENT_4K);
             if (ready)
-                engine->PageTableDirty = FALSE;
+                InterlockedExchange(&engine->PageTableDirty, FALSE);
         }
     }
     engine->LoadedRoot = ready ? root : 0;
@@ -1317,7 +1318,8 @@ MaliCanPrestageSameRoot(const MTK_WDDM_DEVICE_EXTENSION *adapter, const MALI_WDD
 
     if (!job || job->SkipHardware || !job->Root || !engine->LoadedRoot ||
         job->Root != engine->LoadedRoot || job->Root != engine->ActiveRoot ||
-        engine->PageTableDirty || engine->StopWorker ||
+        InterlockedCompareExchange((volatile LONG *)&engine->PageTableDirty, 0, 0) ||
+        engine->StopWorker ||
         InterlockedCompareExchange((volatile LONG *)&engine->PagingWaitActive, 0, 0) ||
         InterlockedCompareExchange64((volatile LONG64 *)&engine->Preempt[0], 0, 0) ||
         InterlockedCompareExchange64((volatile LONG64 *)&engine->Preempt[1], 0, 0))
@@ -1416,9 +1418,21 @@ static VOID
 MaliDrainQueueLocked(MTK_WDDM_DEVICE_EXTENSION *adapter)
 {
     MALI_WDDM_ENGINE_STATE *engine = &adapter->Engine;
-    if (!engine->Registers || engine->State == MaliEngineResetRequired ||
-        engine->State == MaliEngineResetComplete)
+    if (!engine->Registers || engine->State == MaliEngineResetComplete)
         return;
+    /* Even after a job fault or rejection (MaliEngineResetRequired), VidSch may
+     * issue DxgkDdiPreemptCommand before calling ResetFromTimeout; acknowledge
+     * pending preempts immediately so Windows never stalls 2s on Tdr:9. */
+    if (engine->State == MaliEngineResetRequired) {
+        MaliProcessPreempts(adapter);
+        return;
+    }
+    /* Do not launch new hardware jobs while DXGK_OPERATION_FLUSH_TLB is draining
+     * the GPU to idle; still acknowledge preempts so VidSch cannot stall. */
+    if (InterlockedCompareExchange(&engine->PagingWaitActive, 0, 0)) {
+        MaliProcessPreempts(adapter);
+        return;
+    }
 
     for (UINT pass = 0; pass < 2u; ++pass) {
         MALI_WDDM_JOB job;
@@ -1850,10 +1864,13 @@ MaliServiceJobInterrupt(MTK_WDDM_DEVICE_EXTENSION *adapter, ULONG irqRegister)
          * next job immediately while notifying the completed fence and waking
          * the A76 worker to pre-stage the job after next. */
         if (InterlockedCompareExchange(&engine->NextReady, 1, 1) == 1 &&
-            !engine->PageTableDirty &&
+            !InterlockedCompareExchange(&engine->PageTableDirty, 0, 0) &&
             !InterlockedCompareExchange(&engine->PagingWaitActive, 0, 0) &&
             !InterlockedCompareExchange64(&engine->Preempt[0], 0, 0) &&
             !InterlockedCompareExchange64(&engine->Preempt[1], 0, 0) &&
+#ifdef MALI_WDDM_MT6789_DVFS
+            !adapter->Dvfs.Prepared.ToRate &&
+#endif
             !engine->StopWorker &&
             !MaliHasFault(engine)) {
             const UINT nextSlot = engine->NextSlot;

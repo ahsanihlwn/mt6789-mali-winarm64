@@ -42,7 +42,7 @@ BOOLEAN MtkDispBindMmio(MTK_DISP_MMIO *Io, void *Region)
 #endif
 
 /* ------------------------------------------------------------------ */
-/* MT6789 (Helio G99)                                                  */
+/* MediaTek MT6789                                                     */
 /* ------------------------------------------------------------------ */
 static const MTK_DISP_SOC_DESC g_Mt6789 = {
     .Name     = "MT6789",

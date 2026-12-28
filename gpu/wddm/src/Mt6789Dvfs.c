@@ -24,6 +24,37 @@
 #define POSTDIV_TABLE_CAP_HZ 1100000000u
 #define POSTDIV_SETTLE_US 20u
 
+/* GUID_CONSOLE_DISPLAY_STATE {6fe69556-704a-47a0-8f24-c28d936fda47}:
+ * 0 = Display OFF, 1 = Display ON, 2 = Display DIM. */
+static const GUID MaliConsoleDisplayStateGuid = {
+    0x6fe69556u, 0x704au, 0x47a0u,
+    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static bool IsDisplayOff(const MALI_MT6789_DVFS *dvfs)
+{
+    return ReadAcquire(&dvfs->VidPnHidden) != 0 || ReadAcquire(&dvfs->ConsoleOff) != 0;
+}
+
+static NTSTATUS MaliDvfsConsoleDisplayCallback(
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context)
+{
+    MALI_MT6789_DVFS *dvfs = (MALI_MT6789_DVFS *)Context;
+    if (!dvfs || !SettingGuid || !Value || ValueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    if (RtlEqualMemory(SettingGuid, &MaliConsoleDisplayStateGuid, sizeof(GUID))) {
+        const ULONG state = *(const ULONG *)Value;
+        const LONG off = (state == 0u) ? 1L : 0L;
+        const LONG prev = InterlockedExchange(&dvfs->ConsoleOff, off);
+        if (prev != off)
+            KeSetEvent(&dvfs->WakeEvent, IO_NO_INCREMENT, FALSE);
+    }
+    return STATUS_SUCCESS;
+}
+
 enum { Tx, Rx, Send, Set, Clear, Receive };
 static const struct {
     ULONG Address;
@@ -341,7 +372,9 @@ static ULONG TargetRate(MTK_WDDM_DEVICE_EXTENSION *adapter, const MALI_MT6789_DV
         }
     }
 
-    uint32_t clampedHz = MaliControlClampClockHz(&adapter->Control, targetHz, liveTempDeciC);
+    uint32_t clampedHz = (IsDisplayOff(dvfs) && MaliLoadIsDownshift(decision))
+        ? targetHz
+        : MaliControlClampClockHz(&adapter->Control, targetHz, liveTempDeciC);
 
     /* Never leap more than 1 stock OPP upward above 990 MHz in a single hop,
      * even when custom MinClockHz > 990 MHz is set: climb smoothly 1 OPP/tick. */
@@ -453,20 +486,99 @@ static VOID ClockWorker(PVOID context)
     MALI_WDDM_LOAD_DIAG_INFO previous = {0};
     MALI_LOAD_REQUEST wanted = {0};
     UINT32 previousPowerMode = 0;
+    bool parked = false;
+    PVOID waitObjs[2] = { &dvfs->StopEvent, &dvfs->WakeEvent };
 
     KeLeaveCriticalRegion();
-    while (KeWaitForSingleObject(&dvfs->StopEvent, Executive, KernelMode, FALSE,
-                                 &dvfs->Period) == STATUS_TIMEOUT && !engine->StopWorker) {
+    for (;;) {
+        if (parked) {
+            InterlockedExchange(&dvfs->Parked, 1);
+            InterlockedIncrement(&dvfs->ParkCount);
+        }
+        PLARGE_INTEGER timeout = parked ? NULL : &dvfs->Period;
+        const NTSTATUS waitStatus = KeWaitForMultipleObjects(
+            2, waitObjs, WaitAny, Executive, KernelMode, FALSE, timeout, NULL);
+        if (parked) {
+            InterlockedExchange(&dvfs->Parked, 0);
+            parked = false;
+            wanted = (MALI_LOAD_REQUEST){0};
+            previous = (MALI_WDDM_LOAD_DIAG_INFO){0};
+            policy = (MALI_LOAD_POLICY){0};
+        }
+        if (waitStatus == STATUS_WAIT_0 || engine->StopWorker)
+            break;
+
         const UINT32 powerMode = (UINT32)ReadAcquire(&dvfs->PowerMode);
+        if (MaliLoadPowerBlocked(powerMode)) {
+            previousPowerMode = powerMode;
+            wanted = (MALI_LOAD_REQUEST){0};
+            previous = (MALI_WDDM_LOAD_DIAG_INFO){0};
+            policy = (MALI_LOAD_POLICY){0};
+            CanPrepare(dvfs, true);
+            /* D3 / quiesced / stable power: park at 0 Hz until Resume or Stop. */
+            parked = true;
+            continue;
+        }
+
         const UINT32 submissions = HardwareSubmissions(engine);
         MALI_WDDM_LOAD_DIAG_INFO sample;
-        if (powerMode != previousPowerMode || MaliLoadPowerBlocked(powerMode) ||
+        if (powerMode != previousPowerMode ||
             !NT_SUCCESS(MaliWddmSnapshotLoad(adapter, &sample))) {
             previousPowerMode = powerMode;
             wanted = (MALI_LOAD_REQUEST){0};
             previous = (MALI_WDDM_LOAD_DIAG_INFO){0};
             policy = (MALI_LOAD_POLICY){0};
             CanPrepare(dvfs, true);
+            continue;
+        }
+
+        if (IsDisplayOff(dvfs)) {
+            /* Display OFF (Modern Standby / monitor blank): immediately drive GPU
+             * down to QUALIFIED_LOW_HZ (390 MHz) and relax PMIC rails to 850 mV,
+             * then park ClockWorker at 0 Hz (infinite wait) until Display ON. */
+            policy = (MALI_LOAD_POLICY){0};
+            previous = sample;
+            const ULONG curRate = ReadMfgRate(adapter);
+            const ULONG floorRate = TargetRate(adapter, dvfs, curRate, MaliLoadLowerThermal);
+            if (floorRate && curRate && curRate != floorRate) {
+                wanted = (MALI_LOAD_REQUEST){
+                    .ValidUntilQpc = sample.SampleQpc + 4 * dvfs->FrameQpc,
+                    .Epoch = sample.Epoch,
+                    .HardwareSubmissions = submissions,
+                    .Decision = MaliLoadLowerThermal,
+                    .PowerMode = powerMode
+                };
+                if (CanPrepare(dvfs, true) && PrepareHop(adapter, &wanted))
+                    wanted = (MALI_LOAD_REQUEST){0};
+            } else {
+                wanted = (MALI_LOAD_REQUEST){0};
+                if ((ULONG)InterlockedCompareExchange(&dvfs->LastRailUv, 0, 0) > QUALIFIED_RAIL_UV &&
+                    CanPrepare(dvfs, false)) {
+                    const MTK_GPU_OPP *curOppNow = FindOppByRate(curRate);
+                    const ULONG floorUv = curOppNow ? RequiredRailUvForOpp(curOppNow) : QUALIFIED_RAIL_UV;
+                    if ((ULONG)InterlockedCompareExchange(&dvfs->LastRailUv, 0, 0) > floorUv) {
+                        RENNSPROJECT_MT6789_GPU_RAILS_QUERY q;
+                        RENNSPROJECT_MT6789_GPU_RAILS_SET s = {
+                            .Magic = RENNSPROJECT_MT6789_GPU_RAILS_SET_MAGIC,
+                            .Size = sizeof(s),
+                            .TargetUv = floorUv,
+                            .Status = STATUS_DEVICE_NOT_READY
+                        };
+                        (VOID)InvokeRails(dvfs, &q, &s);
+                    }
+                }
+                if (CanPrepare(dvfs, false) || dvfs->Report.Faulted) {
+                    const ULONG settledRate = ReadMfgRate(adapter);
+                    const ULONG settledFloor = TargetRate(adapter, dvfs, settledRate, MaliLoadLowerThermal);
+                    const ULONG settledUv = (ULONG)InterlockedCompareExchange(&dvfs->LastRailUv, 0, 0);
+                    const MTK_GPU_OPP *settledOpp = FindOppByRate(settledRate);
+                    const ULONG settledFloorUv = settledOpp ? RequiredRailUvForOpp(settledOpp) : QUALIFIED_RAIL_UV;
+                    if (dvfs->Report.Faulted || !settledRate || !settledFloor ||
+                        (settledRate == settledFloor && settledUv <= settledFloorUv)) {
+                        parked = true;
+                    }
+                }
+            }
             continue;
         }
 
@@ -759,6 +871,7 @@ bool MaliMt6789DvfsQuiesce(MTK_WDDM_DEVICE_EXTENSION *adapter)
 
     SetQuiesced(&adapter->Dvfs, true);
     (VOID)CanPrepare(&adapter->Dvfs, true);
+    KeSetEvent(&adapter->Dvfs.WakeEvent, IO_NO_INCREMENT, FALSE);
     return true;
 }
 
@@ -766,6 +879,44 @@ bool MaliMt6789DvfsQuiesce(MTK_WDDM_DEVICE_EXTENSION *adapter)
 void MaliMt6789DvfsResume(MTK_WDDM_DEVICE_EXTENSION *adapter)
 {
     SetQuiesced(&adapter->Dvfs, false);
+    KeSetEvent(&adapter->Dvfs.WakeEvent, IO_NO_INCREMENT, FALSE);
+}
+
+void MaliMt6789DvfsSetDisplayHidden(MTK_WDDM_DEVICE_EXTENSION *adapter, BOOLEAN hidden)
+{
+    if (!adapter)
+        return;
+    MALI_MT6789_DVFS *dvfs = &adapter->Dvfs;
+    const LONG next = hidden ? 1L : 0L;
+    const LONG prev = InterlockedExchange(&dvfs->VidPnHidden, next);
+    if (prev != next)
+        KeSetEvent(&dvfs->WakeEvent, IO_NO_INCREMENT, FALSE);
+}
+
+/* Called at PASSIVE_LEVEL OUTSIDE SubmitMutex before entering D3. Relaxes PMIC
+ * Vgpu/Vsram down to 850 mV ONLY if the current hardware OPP is already safe
+ * at 850 mV (honoring voltage-before-frequency). */
+void MaliMt6789DvfsRelaxRailForPowerDown(MTK_WDDM_DEVICE_EXTENSION *adapter)
+{
+    if (!adapter || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    MALI_MT6789_DVFS *dvfs = &adapter->Dvfs;
+    if (!dvfs->ApmixedReadback || !dvfs->TopClockReadback || !dvfs->SegmentReadback)
+        return;
+    if ((ULONG)InterlockedCompareExchange(&dvfs->LastRailUv, 0, 0) <= QUALIFIED_RAIL_UV)
+        return;
+    const ULONG curRate = ReadMfgRate(adapter);
+    const MTK_GPU_OPP *curOpp = FindOppByRate(curRate);
+    if (!curOpp || RequiredRailUvForOpp(curOpp) > QUALIFIED_RAIL_UV)
+        return;
+    RENNSPROJECT_MT6789_GPU_RAILS_QUERY q;
+    RENNSPROJECT_MT6789_GPU_RAILS_SET s = {
+        .Magic = RENNSPROJECT_MT6789_GPU_RAILS_SET_MAGIC,
+        .Size = sizeof(s),
+        .TargetUv = QUALIFIED_RAIL_UV,
+        .Status = STATUS_DEVICE_NOT_READY
+    };
+    (VOID)InvokeRails(dvfs, &q, &s);
 }
 
 static PVOID MapClockRange(ULONGLONG address, ULONG length, ULONG protection)
@@ -777,12 +928,19 @@ static PVOID MapClockRange(ULONGLONG address, ULONG length, ULONG protection)
 void MaliMt6789DvfsStop(MTK_WDDM_DEVICE_EXTENSION *adapter)
 {
     MALI_MT6789_DVFS *dvfs = &adapter->Dvfs;
+    if (dvfs->ConsolePowerHandle) {
+        PoUnregisterPowerSettingCallback(dvfs->ConsolePowerHandle);
+        dvfs->ConsolePowerHandle = NULL;
+    }
     if (dvfs->Worker) {
         KeSetEvent(&dvfs->StopEvent, IO_NO_INCREMENT, FALSE);
         ZwWaitForSingleObject(dvfs->Worker, FALSE, NULL);
         ZwClose(dvfs->Worker);
         dvfs->Worker = NULL;
     }
+    InterlockedExchange(&dvfs->VidPnHidden, 0);
+    InterlockedExchange(&dvfs->ConsoleOff, 0);
+    InterlockedExchange(&dvfs->Parked, 0);
     /* The render worker has already joined, or startup failed before a
      * prepared hop could be published. Neither thread can use these maps. */
     for (UINT i = 0; i < ARRAYSIZE(MailboxResources); ++i) {
@@ -893,8 +1051,19 @@ void MaliMt6789DvfsStart(MTK_WDDM_DEVICE_EXTENSION *adapter)
     if (!TargetRate(adapter, dvfs, rate, MaliLoadLowerIdle))
         goto fail;
 
-    MaliMt6789DvfsResume(adapter);
     KeInitializeEvent(&dvfs->StopEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&dvfs->WakeEvent, SynchronizationEvent, FALSE);
+    InterlockedExchange(&dvfs->VidPnHidden, 0);
+    InterlockedExchange(&dvfs->ConsoleOff, 0);
+    InterlockedExchange(&dvfs->Parked, 0);
+    InterlockedExchange(&dvfs->ParkCount, 0);
+    MaliMt6789DvfsResume(adapter);
+    (VOID)PoRegisterPowerSettingCallback(
+        NULL,
+        &MaliConsoleDisplayStateGuid,
+        MaliDvfsConsoleDisplayCallback,
+        dvfs,
+        &dvfs->ConsolePowerHandle);
     KIRQL irql;
     KeAcquireSpinLock(&dvfs->Lock, &irql);
     adapter->DvfsThermal.BoostDeadline = 0;

@@ -11,7 +11,7 @@
 #include "Debug.h"
 
 #include "../../drivers/panfrost/pan_public.h"
-#include "../../../../../../windrv/wddm/include/mali_wddm_allocation.h"
+#include "mali_wddm_allocation.h"
 
 #include <d3d9types.h>
 #include <d3d9caps.h>
@@ -37,6 +37,7 @@
 EXTERN_C struct pipe_screen *d3d10_create_screen(void);
 extern "C" void __cdecl mali_drm_drain_wddm(void);
 extern "C" void __cdecl mali_drm_flush_wddm_batch(void);
+extern "C" void MaliPaceBackgroundPresent(void);
 extern "C" uint32_t __cdecl mali_drm_bridge_wddm_sync(uint32_t external_sync_handle);
 extern "C" void __cdecl mali_drm_close_wddm_sync(uint32_t sync_handle);
 extern "C" int __cdecl mali_drm_signal_wddm_sync_node0(uint32_t sync_handle, uint64_t value);
@@ -3392,65 +3393,71 @@ D3D9Present(HANDLE hDevice, const D3DDDIARG_PRESENT *pData)
 {
    D3D9Device *dev = (D3D9Device *)hDevice;
    if (!dev || !pData) return E_INVALIDARG;
-   D3D9DevLock guard(&dev->dev_lock);
+   HRESULT result = S_OK;
+   bool presented = false;
+   {
+      D3D9DevLock guard(&dev->dev_lock);
 
-   D3D9Resource *src = (D3D9Resource *)pData->hSrcResource;
-   D3D9Resource *dst = (D3D9Resource *)pData->hDstResource;
-   if (!src || !src->resource)
-      return S_OK;
+      D3D9Resource *src = (D3D9Resource *)pData->hSrcResource;
+      D3D9Resource *dst = (D3D9Resource *)pData->hDstResource;
+      if (!src || !src->resource)
+         return S_OK;
 
-   /* Case 1: WDDM runtime Present (windowed DWM redirection Blt or Flip).
-    * Do NOT run an unclipped full-surface pipe->blit(src -> dst) first!
-    * For windowed D3D9 Presents (Java2D/Swing/DWM), dst is the framed window
-    * redirection surface and dxgkrnl passes exact SrcRect/DstRect/pDstSubRects
-    * to KMD DxgkDdiPresent via pfnPresentCb. Also wait for pfnPresentCb on
-    * dev->hContext to finish before returning so Panfrost's separate Node-0
-    * context cannot overwrite a single-buffered COPY backbuffer mid-copy. */
-   if (src->runtime_allocation && dev->cb.pfnPresentCb && D3D9EnsureContext(dev) &&
-       (!dst || (dst->runtime_allocation && src->runtime_allocation != dst->runtime_allocation))) {
-      D3D9FlushAndOrderPresent(dev);
-      D3DDDICB_PRESENT cb = {};
-      cb.hSrcAllocation = src->runtime_allocation;
-      cb.hDstAllocation = dst ? dst->runtime_allocation : 0;
-      cb.hContext = dev->hContext;
-      HRESULT hr = dev->cb.pfnPresentCb(dev->hRTDevice, &cb);
-      if (SUCCEEDED(hr))
-         D3D9WaitPresentComplete(dev);
-      return hr;
-   }
-
-   /* Case 2: Fallback when src has no WDDM runtime allocation (or src == dst) */
-   if (dst && dst->resource) {
-      if (src->resource != dst->resource) {
-         struct pipe_blit_info bi = {};
-         bi.src.resource = src->resource;
-         bi.src.level = pData->SrcSubResourceIndex % src->mip_levels;
-         bi.src.format = util_format_is_srgb(dst->resource->format)
-                         ? src->resource->format : util_format_linear(src->resource->format);
-         u_box_origin_2d(src->resource->width0, src->resource->height0, &bi.src.box);
-         bi.dst.resource = dst->resource;
-         bi.dst.level = pData->DstSubResourceIndex % dst->mip_levels;
-         bi.dst.format = dst->resource->format;
-         u_box_origin_2d(dst->resource->width0, dst->resource->height0, &bi.dst.box);
-         bi.mask = PIPE_MASK_RGBA;
-         bi.filter = (src->resource->width0 == dst->resource->width0 &&
-                      src->resource->height0 == dst->resource->height0)
-                     ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
-         dev->pipe->blit(dev->pipe, &bi);
+      /* Case 1: WDDM runtime Present (windowed DWM redirection Blt or Flip).
+       * Do NOT run an unclipped full-surface pipe->blit(src -> dst) first!
+       * For windowed D3D9 Presents (Java2D/Swing/DWM), dst is the framed window
+       * redirection surface and dxgkrnl passes exact SrcRect/DstRect/pDstSubRects
+       * to KMD DxgkDdiPresent via pfnPresentCb. Also wait for pfnPresentCb on
+       * dev->hContext to finish before returning so Panfrost's separate Node-0
+       * context cannot overwrite a single-buffered COPY backbuffer mid-copy. */
+      if (src->runtime_allocation && dev->cb.pfnPresentCb && D3D9EnsureContext(dev) &&
+          (!dst || (dst->runtime_allocation && src->runtime_allocation != dst->runtime_allocation))) {
+         D3D9FlushAndOrderPresent(dev);
+         D3DDDICB_PRESENT cb = {};
+         cb.hSrcAllocation = src->runtime_allocation;
+         cb.hDstAllocation = dst ? dst->runtime_allocation : 0;
+         cb.hContext = dev->hContext;
+         result = dev->cb.pfnPresentCb(dev->hRTDevice, &cb);
+         if (SUCCEEDED(result)) {
+            D3D9WaitPresentComplete(dev);
+            presented = true;
+         }
+      } else if (dst && dst->resource) {
+         /* Case 2: Fallback when src has no WDDM runtime allocation (or src == dst) */
+         if (src->resource != dst->resource) {
+            struct pipe_blit_info bi = {};
+            bi.src.resource = src->resource;
+            bi.src.level = pData->SrcSubResourceIndex % src->mip_levels;
+            bi.src.format = util_format_is_srgb(dst->resource->format)
+                            ? src->resource->format : util_format_linear(src->resource->format);
+            u_box_origin_2d(src->resource->width0, src->resource->height0, &bi.src.box);
+            bi.dst.resource = dst->resource;
+            bi.dst.level = pData->DstSubResourceIndex % dst->mip_levels;
+            bi.dst.format = dst->resource->format;
+            u_box_origin_2d(dst->resource->width0, dst->resource->height0, &bi.dst.box);
+            bi.mask = PIPE_MASK_RGBA;
+            bi.filter = (src->resource->width0 == dst->resource->width0 &&
+                         src->resource->height0 == dst->resource->height0)
+                        ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
+            dev->pipe->blit(dev->pipe, &bi);
+         }
+         struct pipe_fence_handle *fence = NULL;
+         dev->pipe->flush(dev->pipe, &fence, 0);
+         mali_drm_flush_wddm_batch();
+         if (fence) {
+            dev->pipe->screen->fence_finish(dev->pipe->screen, dev->pipe, fence, 3000000000ull);
+            dev->pipe->screen->fence_reference(dev->pipe->screen, &fence, NULL);
+         }
+         presented = true;
+      } else {
+         dev->pipe->flush(dev->pipe, NULL, 0);
+         mali_drm_flush_wddm_batch();
+         presented = true;
       }
-      struct pipe_fence_handle *fence = NULL;
-      dev->pipe->flush(dev->pipe, &fence, 0);
-      mali_drm_flush_wddm_batch();
-      if (fence) {
-         dev->pipe->screen->fence_finish(dev->pipe->screen, dev->pipe, fence, 3000000000ull);
-         dev->pipe->screen->fence_reference(dev->pipe->screen, &fence, NULL);
-      }
-      return S_OK;
    }
-
-   dev->pipe->flush(dev->pipe, NULL, 0);
-   mali_drm_flush_wddm_batch();
-   return S_OK;
+   if (presented)
+      MaliPaceBackgroundPresent();
+   return result;
 }
 
 static HRESULT APIENTRY

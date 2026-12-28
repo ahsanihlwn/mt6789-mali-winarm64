@@ -18,7 +18,7 @@
 #endif
 
 /* ------------------------------------------------------------------ */
-/* MT6789 (Helio G99) — full, verified against the vendor tree          */
+/* MediaTek MT6789 — full, verified against the vendor tree             */
 /* ------------------------------------------------------------------ */
 static const MTK_GPU_SOC_DESC g_Mt6789 = {
     .Name     = "MT6789",
