@@ -2,7 +2,7 @@
 
 All notable changes to the **ARM Mali-G57 MC2 (MediaTek MT6789) WDDM Driver for Windows 11 ARM64** (`RennsProject_arm_mali`) are documented in this file.
 
-## [29.0.146.68] - 2026-12-29 *(Built, Signed & Staged — Pending Live Tablet Wake Verification)*
+## [29.0.146.68] - 2026-12-30 *(Live Silicon Verified)*
 
 ### Performance & Power
 - **Automatic Background / Occluded App Frame Pacing (`gpu/umd-d3d10/DxgiFns.cpp`, `D3D9Umd.cpp`):**
@@ -16,7 +16,7 @@ All notable changes to the **ARM Mali-G57 MC2 (MediaTek MT6789) WDDM Driver for 
   - `RennsProject_arm_mali.inf` / `RennsProject_arm_mali.cat`
   - `MaliWddmDesc = "ARM Mali-G57 MC2"`, `DiskName = "Mali WDDM Driver Disk"`
   - Clean native module names: `RennsProject_arm_mali_d3d12*.dll`, `RennsProject_arm_mali_cl.dll`, `RennsProject_arm_mali_dxbc.dll`.
-- Built and test-signed all 3 architectures (`ARM64`, `x64`, `x86 WoW64`) + KMD `29.0.146.68` (`Inf2Cat /os:10_GE_ARM64` 0 errors / 0 warnings, 0 `PANFROST_EXP_GL46` leakage in OS UMDs).
+- **Live tablet verification (`oem58.inf`):** `ARM Mali-G57 MC2` `29.0.146.68` active cleanly in Task Manager / Device Manager (`17/17` critical PnP devices `OK`, `0` DWM/GPU crashes, `Faults=0 Resets=0`, `990 MHz`, `49.7–50.3°C`, `Inf2Cat /os:10_GE_ARM64` 0E/0W, 0 `PANFROST_EXP_GL46` leakage in OS UMDs).
 
 ---
 
