@@ -2,7 +2,7 @@
  * Stage B Native Tablet Smoke Test for Direct PanCL OpenCL 3.0 ICD
  * (ZERO registry edits, ZERO vulkan-1.dll, ZERO clspv.exe)
  *
- * Usage on physical P13001L tablet:
+ * Usage on physical MT6789 ARM64 device:
  *   pancl_native_smoke.exe RennsProject_pancl_exp_arm64.dll
  *   pancl_native_smoke.exe RennsProject_pancl_exp_x64.dll
  *
@@ -220,7 +220,7 @@ int main(int argc, char **argv)
    cl_uint nplat = 0;
    cl_int err = pGetPlat(1, &plat, &nplat);
    if (err != CL_SUCCESS || nplat == 0 || !plat) {
-      printf("NO_MALI_DEVICE: clIcdGetPlatformIDsKHR returned err=%d nplat=%u (run on physical P13001L tablet)\n",
+      printf("NO_MALI_DEVICE: clIcdGetPlatformIDsKHR returned err=%d nplat=%u (run on physical MT6789 ARM64 device)\n",
              err, nplat);
       FreeLibrary(mod);
       return 3;

@@ -17,7 +17,7 @@ $SysIncArgs = @(
     '/imsvc', (Join-Path $VcRoot  'include')
 )
 
-$ExpRo     = 'D:\PORT\iOS 27\edk2-UEFI-mtk\FINAL_DRIVER\P13001L\MT6789\Windows\src\ARM_Mali-G57_MC2\experimental'
+$ExpRo     = if ($env:MALI_EXP_ROOT) { $env:MALI_EXP_ROOT } else { Join-Path $PSScriptRoot '..\experimental' }
 $BridgeInc = Join-Path $ExpRo 'gpu-bridge\include'
 $BridgeSrc = Get-ChildItem (Join-Path $ExpRo 'gpu-bridge\src') -Filter '*.c' | Sort-Object Name | ForEach-Object { $_.FullName }
 $ApiInc    = Join-Path $WorkRoot 'd3d12\include'

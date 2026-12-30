@@ -1,6 +1,6 @@
 # ARM Mali-G57 MC2 (MediaTek MT6789) WDDM Driver for Windows 11 ARM64
 
-Full native **WDDM 2.9** display, 3D, and compute driver for **ARM Mali-G57 MC2 (MediaTek MT6789)** on **Windows 11 ARM64** (tested on the itel VistaTab 30 Pro).
+Full native **WDDM 2.9** display, 3D, and compute driver for **ARM Mali-G57 MC2 (MediaTek MT6789 / Helio G99)** on **Windows 11 ARM64**.
 
 Everything installs cleanly from a single DriverStore package (`RennsProject_arm_mali.inf`) with **zero `System32` patching** across **ARM64**, **x64**, and **32-bit x86 WoW64**.
 
