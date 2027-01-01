@@ -4,7 +4,7 @@ Full native **WDDM 2.9** display, 3D, and compute driver for **ARM Mali-G57 MC2 
 
 Everything installs cleanly from a single DriverStore package (`RennsProject_arm_mali.inf`) with **zero `System32` patching** across **ARM64**, **x64**, and **32-bit x86 WoW64**.
 
-**Full Native Direct3D (Non-DXVK):** Direct3D 9/9Ex, Direct3D 10/10.1, Direct3D 11, and Direct3D 12 target Mali-G57 Valhall v9 and the native WDDM kernel driver directly — **without DXVK or Vulkan translation layers**. ARM64 OpenGL, EGL/GLES 3.2, OpenCL 3.0, and Vulkan 1.3 likewise run natively on the GPU.
+**Full Native Direct3D (Non-DXVK):** Direct3D 9/9Ex, Direct3D 10/10.1, Direct3D 11 (working), and Direct3D 12 (in progress) target Mali-G57 Valhall v9 and the native WDDM kernel driver directly — **without DXVK or Vulkan translation layers**. ARM64 OpenGL, EGL/GLES 3.2, OpenCL 3.0, and Vulkan 1.3 likewise run natively on the GPU.
 
 See [CHANGELOG.md](CHANGELOG.md) for version history.
 
